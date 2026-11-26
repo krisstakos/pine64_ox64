@@ -9,9 +9,13 @@ set -euo pipefail
 . /work/scripts/versions.sh
 git config --global --add safe.directory '*'
 
-KSRC=/work/src/linux
-KOUT=/work/out/kernel-build
-DEST=/work/out/kernel
+# KTREE selects the kernel worktree: "linux" (default) or "linux-<topic>",
+# so parallel work on several topics never shares a checkout or a build dir.
+KTREE=${KTREE:-linux}
+case "$KTREE" in linux|linux-*) ;; *) echo "!! KTREE must be linux or linux-<topic>"; exit 1 ;; esac
+KSRC=/work/src/$KTREE
+KOUT=/work/out/kernel-build${KTREE#linux}
+DEST=/work/out/kernel${KTREE#linux}
 PATCHES=/work/src/buildroot_bouffalo/board/pine64/ox64/patches/linux
 DEFCONFIG=/work/src/buildroot_bouffalo/board/pine64/ox64/linux_defconfig
 TOPICS=/work/scripts/topics.conf
@@ -42,9 +46,14 @@ Branches (in src/linux):
   integrate [base]     rebuild ox64/integration = base + merge of every ox64/* topic
   verify               build topics on $LINUX_OB_BASE and check they equal the reference
 
+  worktree <topic> [parent]
+                       check out ox64/<topic> (created from the base or ox64/<parent> if
+                       missing) in its own worktree src/linux-<topic>; then build it with
+                       KTREE=linux-<topic> ./ox64 kernel build  (-> out/kernel-<topic>/)
   checkpatch <topic>   run checkpatch.pl on the commits of ox64/<topic> (upstream readiness)
   config | menuconfig | build | check | make <args>
                        configure/build the checked-out tree -> out/kernel/
+                       (KTREE=linux-<topic>: the worktree src/linux-<topic> -> out/kernel-<topic>/)
 EOF
 }
 
@@ -163,6 +172,18 @@ case "${1:-help}" in
         echo "!! topic split differs from reference:"; g diff --stat "$REF_BRANCH" ox64-verify/integration; exit 1
     fi
     ;;
+  worktree)
+    t=${2:?topic}; wt=/work/src/linux-$t; br=ox64/$t
+    [ -e "$wt" ] && { echo "!! $wt exists"; exit 1; }
+    if g rev-parse -q --verify "refs/heads/$br" >/dev/null; then
+        g worktree add "$wt" "$br"
+    else
+        g worktree add -b "$br" "$wt" "${3:+ox64/}${3:-${BASE:-origin/master}}"
+    fi
+    # relative link: the same worktree then works on the host and in the container
+    echo "gitdir: ../linux/.git/worktrees/linux-$t" > "$wt/.git"
+    echo ">> src/linux-$t on $br; build with: KTREE=linux-$t ./ox64 kernel build"
+    ;;
   checkpatch)
     t=${2:?topic}; base=${BASE:-origin/master}
     cd "$KSRC"
@@ -182,7 +203,8 @@ case "${1:-help}" in
     cat /work/scripts/kernel-ox64.config >> "$KOUT/.config"
     kmake olddefconfig
     for opt in ARCH_BOUFFALOLAB SOC_BOUFFALOLAB SERIAL_BFLB SERIAL_BFLB_CONSOLE MMC_SDHCI_BFLB \
-               PINCTRL_BFLB_GPIO BFLB_IPC I2C_BFLB I2C_CHARDEV SPI_BFLB SPI_SPIDEV; do
+               PINCTRL_BFLB_GPIO BFLB_IPC I2C_BFLB I2C_CHARDEV SPI_BFLB SPI_SPIDEV \
+               CFG80211 BFLB_WIFI; do
         printf '  %-22s %s\n' "$opt" "$(grep -E "^(# )?CONFIG_$opt[= ]" "$KOUT/.config" | head -1)"
     done
     ;;
@@ -195,7 +217,7 @@ case "${1:-help}" in
     cp "$KOUT/arch/riscv/boot/Image" "$DEST/"
     cp "$KOUT/arch/riscv/boot/dts/$DTB" "$DEST/" 2>/dev/null \
         || echo "!! $DTB not built (no BL808 DT in this tree?)"
-    echo ">> kernel $(kmake -s kernelrelease) from branch $(g branch --show-current) -> out/kernel"
+    echo ">> kernel $(kmake -s kernelrelease) from $KTREE, branch $(g branch --show-current) -> ${DEST#/work/}"
     ls -la "$DEST"
     ;;
   check)

@@ -68,6 +68,7 @@ messages. The topics own disjoint files, so they merge without conflicts.
 | `ox64/dts-bl808` | bl808.dtsi, Ox64 + M1s DTS (on top of mailbox-ipc for its header) | ported |
 | `ox64/spi-bflb` | **new:** SPI host driver for the D0 SPI1 + binding + GLB syscon + DTS (SPI1 on Ox64 pins 21/25/24, CS pin 22), on top of dts-bl808 | written here; builds clean, checkpatch clean; not yet board-tested |
 | `ox64/i2c-bflb` | **new:** I2C driver for the D0 I2C2/I2C3 + binding + DTS (I2C2 on Ox64 pins 27/26), on top of dts-bl808 | written here; builds clean, checkpatch clean; not yet board-tested |
+| `ox64/wifi-bflb` | **new:** cfg80211 fullmac Wi-Fi driver (`bflb_wifi`) for the M0 Wi-Fi firmware + binding + DTS, on top of dts-bl808 + firmware-m0-loader. See [Wi-Fi](#wi-fi) | written here; builds clean (W=1); not yet board-tested |
 | `ox64/integration` | `origin/master` + merge of all `ox64/*` | **builds clean, 0 warnings; not yet boot-tested** |
 | `ox64-ref/openbouffalo-v6.5` | the untouched stack on v6.5 | known-good reference |
 
@@ -80,6 +81,16 @@ Typical loop:
 ./ox64 kernel build                         # -> out/kernel/{Image,bl808-pine64-ox64.dtb,modules}
 ./ox64 sd-kernel /dev/sdX                   # copy Image/DTB/modules onto the SD card (host, sudo)
 ./ox64 console                              # boot and watch
+```
+
+Parallel work (several people or agents at once): give each topic its own
+git worktree and build directory, and never switch branches in someone else's
+checkout:
+
+```bash
+./ox64 kernel worktree wifi-bflb            # src/linux-wifi-bflb on ox64/wifi-bflb
+KTREE=linux-wifi-bflb ./ox64 kernel build   # -> out/kernel-wifi-bflb/ (own build dir)
+KTREE=linux-wifi-bflb ./ox64 sd-kernel /dev/sdX
 ```
 
 Upstream-readiness checks:
@@ -148,3 +159,48 @@ Step-by-step board testing guide: [TESTING.md](TESTING.md)
 - `bouffalolab/toolchain_gcc_t-head_linux` master was emptied upstream; the image pins
   commit `c4afe91` (GCC 10.2, which understands T-Head `-mtune=e907/c906`).
 - The OpenBouffalo README warns that BLDevCube ≥ 1.8.4 does not work. Use 1.8.3 if you flash with the GUI.
+
+## Wi-Fi
+
+The BL808 radio belongs to the M0 core. `ox64/wifi-bflb` adds `bflb_wifi`, a
+cfg80211 **fullmac** driver. It replaces Bouffalo Lab's out-of-tree
+`blwnet_xram` (a fake Ethernet device plus the `blctl` tool) with a normal
+`wlan0`. `iw`, `wpa_supplicant` and NetworkManager drive it.
+
+```
+ D0 (Linux)                                     M0 (bl808-m0-fh.bin, closed)
+ cfg80211 ops --> cmd.c --+                  +-> wifi_mgmr: scan/connect/WPA/SAE
+ wlan0 xmit  ------------ xram.c rings ------+-> MAC/PHY
+                          (XRAM 0x22020000, IPC doorbells, PLIC IRQ 54)
+```
+
+- The driver loads `/lib/firmware/bl808-m0-fh.bin` (installed by the
+  `blwnet_xram` buildroot package) into the reserved PSRAM at 0x53F00000 and
+  restarts M0 on it. That firmware also does the IRQ forwarding that
+  m0_lowload did, as in the stock OpenBouffalo images.
+- The firmware runs the supplicant. WPA2 needs wpa_supplicant to pass the PMK
+  (4-way handshake offload), and WPA3 needs it to pass the SAE password. Both
+  are advertised. `wpa_supplicant -Dnl80211` uses them automatically.
+- Scans: the firmware has no "done" event, so results are read 4 s after the
+  start. Its records hold no IEs, so SSID/rates/DS/RSN/WPA IEs are built from
+  its auth/cipher summary.
+- Not yet: AP mode (the firmware supports it; to be added through
+  `add_virtual_intf`), monitor mode, power save, and moving the doorbells
+  onto the mailbox framework (the `ox64/mailbox-ipc` driver is only an irq
+  domain today).
+
+Board test plan (first boot):
+
+```bash
+modprobe bflb_wifi; dmesg | grep bflb       # "BL808 Wi-Fi, firmware ... MAC ..."
+cat /sys/kernel/debug/*.wifi/status         # rings, firmware version, firmware DHCP lease
+iw dev wlan0 scan | grep -E 'BSS|SSID|signal'
+iw dev wlan0 connect <open-ssid>            # open network
+wpa_passphrase <ssid> <pass> > /etc/wpa.conf; wpa_supplicant -B -i wlan0 -c /etc/wpa.conf
+udhcpc -i wlan0; ping -c3 1.1.1.1
+iw dev wlan0 link                           # signal from the firmware link status
+```
+
+Open question for the board: the firmware also runs its own DHCP client.
+Its lease shows up in debugfs. Check whether `udhcpc` on Linux gets the same
+address, and whether the firmware's IP stack takes any frames meant for Linux.
