@@ -69,6 +69,7 @@ messages. The topics own disjoint files, so they merge without conflicts.
 | `ox64/usb-bflb` | **new:** BL808 support for the mainline FOTG210 dual-role driver (PHY power-up + role from `dr_mode` via a PDS syscon) + bindings + DTS (USB-C port, host mode on Ox64), on top of dts-bl808 | written here; builds clean, checkpatch clean; not yet board-tested |
 | `ox64/spi-bflb` | **new:** SPI host driver for the D0 SPI1 + binding + GLB syscon + DTS (SPI1 on Ox64 pins 21/25/24, CS pin 22), on top of dts-bl808 | written here; builds clean, checkpatch clean; not yet board-tested |
 | `ox64/i2c-bflb` | **new:** I2C driver for the D0 I2C2/I2C3 + binding + DTS (I2C2 on Ox64 pins 27/26), on top of dts-bl808 | written here; builds clean, checkpatch clean; not yet board-tested |
+| `ox64/pwm-bflb` | **new:** PWM driver (4 channels, shared period, waveform API with duty offset) + binding + DTS (channel 1 on GPIO26 on Ox64), on top of dts-bl808 | written here; builds clean, 0 warnings in integration, checkpatch clean, dt_binding_check clean; not yet board-tested |
 | `ox64/integration` | `origin/master` + merge of all `ox64/*` | **builds clean, 0 warnings; not yet boot-tested** |
 | `ox64-ref/openbouffalo-v6.5` | the untouched stack on v6.5 | known-good reference |
 
@@ -146,6 +147,18 @@ Step-by-step board testing guide: [TESTING.md](TESTING.md)
   - **VBUS:** unverified whether the Ox64 supplies 5 V to a device on its
     USB-C port in host mode. Use a powered hub if a device doesn't show up.
   - **Clock:** the bus clock is the crystal as a placeholder.
+- PWM:
+  - **Shared period:** the four channels share one counter. Once a channel
+    is enabled, the others can only use the same period (the core rounds
+    to it or fails with `-EBUSY`). Changing the period restarts the counter.
+  - **Clock gate:** the driver relies on the M0 firmware opening the PWM
+    clock gate (GLB_CGEN_CFG1 bit 20, done by OBLFR). There is no GLB clock
+    driver yet.
+  - **Pins:** with function `pwm0`, GPIO n carries channel (n % 8) / 2,
+    positive output on even pins, complementary output on odd pins. This
+    mapping comes from the vendor SDK's board files and is unverified.
+  - **Not exposed:** dead time, brake inputs, the period interrupt, and
+    the second PWM pin function (`pwm1`).
 - Before submitting upstream, replace the `Co-Authored-By:` trailers on the new
   commits with the tag the kernel's AI-assistance rules ask for
   (checkpatch flags it as non-standard).
