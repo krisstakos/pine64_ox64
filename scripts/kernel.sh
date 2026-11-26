@@ -182,7 +182,7 @@ case "${1:-help}" in
     cat /work/scripts/kernel-ox64.config >> "$KOUT/.config"
     kmake olddefconfig
     for opt in ARCH_BOUFFALOLAB SOC_BOUFFALOLAB SERIAL_BFLB SERIAL_BFLB_CONSOLE MMC_SDHCI_BFLB \
-               PINCTRL_BFLB_GPIO BFLB_IPC I2C_BFLB I2C_CHARDEV; do
+               PINCTRL_BFLB_GPIO BFLB_IPC I2C_BFLB I2C_CHARDEV SPI_BFLB SPI_SPIDEV; do
         printf '  %-22s %s\n' "$opt" "$(grep -E "^(# )?CONFIG_$opt[= ]" "$KOUT/.config" | head -1)"
     done
     ;;

@@ -66,6 +66,7 @@ messages. The topics own disjoint files, so they merge without conflicts.
 | `ox64/crypto-seceng` | HW RNG / crypto engine | ported |
 | `ox64/firmware-m0-loader` | M0 firmware loader | ported |
 | `ox64/dts-bl808` | bl808.dtsi, Ox64 + M1s DTS (on top of mailbox-ipc for its header) | ported |
+| `ox64/spi-bflb` | **new:** SPI host driver for the D0 SPI1 + binding + GLB syscon + DTS (SPI1 on Ox64 pins 21/25/24, CS pin 22), on top of dts-bl808 | written here; builds clean, checkpatch clean; not yet board-tested |
 | `ox64/i2c-bflb` | **new:** I2C driver for the D0 I2C2/I2C3 + binding + DTS (I2C2 on Ox64 pins 27/26), on top of dts-bl808 | written here; builds clean, checkpatch clean; not yet board-tested |
 | `ox64/integration` | `origin/master` + merge of all `ox64/*` | **builds clean, 0 warnings; not yet boot-tested** |
 | `ox64-ref/openbouffalo-v6.5` | the untouched stack on v6.5 | known-good reference |
@@ -126,6 +127,15 @@ Step-by-step board testing guide: [TESTING.md](TESTING.md)
     their IRQs.
   - **MAINTAINERS:** no entry yet. MAINTAINERS belongs to `soc-bouffalolab`,
     and an entry next to the UART one would conflict when merging.
+- SPI:
+  - **Word size:** only 8-bit words. The hardware also does 16/24/32-bit
+    frames, but their byte order is unverified.
+  - **No DMA.** Transfers are interrupt-driven, and short ones are polled.
+  - **Chip select:** use `cs-gpios`. The native chip select drops whenever the
+    FIFO runs empty.
+  - **Clock:** the 160 MHz input clock is a fixed-clock placeholder.
+  - **Pin roles:** follow GPIO number mod 4 (CS, MISO, MOSI, SCLK). The
+    swapped MOSI/MISO mode isn't exposed.
 - Before submitting upstream, replace the `Co-Authored-By:` trailers on the new
   commits with the tag the kernel's AI-assistance rules ask for
   (checkpatch flags it as non-standard).

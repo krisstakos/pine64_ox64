@@ -82,6 +82,7 @@ one build directory.
 | `gpiodetect; gpioinfo`, and blink a pin with `gpioset` | `pinctrl-gpio-bflb` |
 | `head -c 16 /dev/hwrng \| xxd` | `crypto-seceng` |
 | `dmesg \| grep -i -E "bflb\|m0"` | `firmware-m0-loader` |
+| `ls /sys/class/spi_master/` shows the 30008000.spi controller; loopback with `spidev_test` (see SPI notes) | `spi-bflb` |
 | `ls /sys/bus/i2c/devices/` shows `i2c-2` (30003000.i2c, numbered by the DT alias). With a sensor on pins 27 (SCL) / 26 (SDA) + 3.3 V pull-ups: `i2cdetect -y -r 2`, `i2cget -y 2 <addr> <reg>` (needs i2c-tools in the rootfs) | `i2c-bflb` (+ `pinctrl-gpio-bflb` input-enable fix) |
 
 ## If mainline doesn't boot
@@ -94,6 +95,27 @@ one build directory.
 - **Find the faulty driver:** disable one driver at a time with
   `./ox64 kernel menuconfig`. A fix then goes on that feature's own
   `ox64/<topic>` branch, followed by `./ox64 kernel integrate`.
+
+## SPI notes
+
+- **Wiring:** header pin 21 = GPIO29 = MISO, 25 = GPIO30 = MOSI,
+  24 = GPIO31 = SCLK, 22 = GPIO28 = chip select (GPIO, active low).
+- **Loopback test** (no device needed):
+  - Wire pin 25 to pin 21.
+  - Give the controller a spidev child in a local, uncommitted DT tweak.
+    `rohm,dh2228fv` is a compatible that spidev binds to:
+    ```
+    &spi1 { spidev@0 { compatible = "rohm,dh2228fv"; reg = <0>; spi-max-frequency = <1000000>; }; };
+    ```
+  - Then run `spidev_test -D /dev/spidev0.0 -v` (or `spidev_test -D /dev/spidev0.0 -s 1000000 -p "hello"`).
+  - RX must equal TX.
+- **Short vs. long transfers:**
+  - Transfers taking up to 20 µs on the wire are polled.
+  - Longer ones use the RX interrupt (PLIC 23).
+  - Test both, e.g. `spidev_test -l 4096`, and check `/proc/interrupts`.
+- **Errors:** "polled transfer timed out" or a hang means the controller
+  isn't clocking. Check that GLB master mode got set: bit 27 of 0x20000510
+  (`devmem 0x20000510`).
 
 ## I2C notes
 
