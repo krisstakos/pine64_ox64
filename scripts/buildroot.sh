@@ -32,6 +32,13 @@ case "${1:-build}" in
         done
         echo "$defconfig" > "$OUT/.ox64_defconfig"
     fi
+    # The container runs as root inside a rootless-Docker user namespace.
+    # tar as root restores the archived owners, and uids outside the
+    # namespace (e.g. perl's tarball, uid 197609) fail with EINVAL.
+    if [ "$(id -u)" = 0 ] && ! grep -q '^BR2_TAR_OPTIONS=".*--no-same-owner' "$OUT/.config"; then
+        "$BR/utils/config" --file "$OUT/.config" --set-str BR2_TAR_OPTIONS "--no-same-owner"
+        brmake olddefconfig
+    fi
     brmake -j"$(nproc)"
     mkdir -p /work/out/images
     cp -v "$OUT"/images/{Image,*.dtb,fw_jump.bin,u-boot.bin,bl808-firmware.bin,sdcard.img,boot.scr,rootfs.ext4} \
