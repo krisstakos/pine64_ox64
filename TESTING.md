@@ -82,6 +82,7 @@ one build directory.
 | `gpiodetect; gpioinfo`, and blink a pin with `gpioset` | `pinctrl-gpio-bflb` |
 | `head -c 16 /dev/hwrng \| xxd` | `crypto-seceng` |
 | `dmesg \| grep -i -E "bflb\|m0"` | `firmware-m0-loader` |
+| `ls /sys/bus/i2c/devices/` shows `i2c-2` (30003000.i2c, numbered by the DT alias). With a sensor on pins 27 (SCL) / 26 (SDA) + 3.3 V pull-ups: `i2cdetect -y -r 2`, `i2cget -y 2 <addr> <reg>` (needs i2c-tools in the rootfs) | `i2c-bflb` (+ `pinctrl-gpio-bflb` input-enable fix) |
 
 ## If mainline doesn't boot
 
@@ -93,3 +94,23 @@ one build directory.
 - **Find the faulty driver:** disable one driver at a time with
   `./ox64 kernel menuconfig`. A fix then goes on that feature's own
   `ox64/<topic>` branch, followed by `./ox64 kernel integrate`.
+
+## I2C notes
+
+- **Wiring:**
+  - Bus: header pin 27 = GPIO6 = SCL, pin 26 = GPIO7 = SDA. Device ground to
+    pin 28, power from pin 36 (3V3 OUT).
+  - Pull-ups: put 2.2–4.7 kΩ from SCL and SDA to 3.3 V. The driver can't
+    enable the internal ones yet.
+- **Probing:**
+  - Use `i2cdetect -r`, which probes with reads. The controller can't send
+    zero-length messages, so the default quick-write probing is not
+    supported.
+- **Bus speed:**
+  - It runs at 400 kHz, so the devices must support fast mode.
+  - If `dmesg` says the frequency is "unreachable", the input clock is not the
+    160 MHz the DT assumes.
+- **Error codes:**
+  - Every access returning `-ENXIO`: check the pull-ups and wiring first.
+  - Every access timing out: the IRQ (PLIC 21) is probably not arriving;
+    check `/proc/interrupts`.

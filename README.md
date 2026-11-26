@@ -62,10 +62,11 @@ messages. The topics own disjoint files, so they merge without conflicts.
 | `ox64/mailbox-ipc` | M0↔D0 IPC mailbox / irq domain | ported: `irq_domain_create_tree`, void `remove` |
 | `ox64/irqchip-bflb-mcu` | MCU interrupt controller | ported: `irq_domain_create_linear` |
 | `ox64/mmc-sdhci-bflb` | SD card host | ported: managed sdhci-pltfm, managed clock |
-| `ox64/pinctrl-gpio-bflb` | GPIO / pinctrl | ported: int `.set`, `pinctrl_gpio_request(gc, off)`, `PIN_CONFIG_LEVEL` |
+| `ox64/pinctrl-gpio-bflb` | GPIO / pinctrl | ported: int `.set`, `pinctrl_gpio_request(gc, off)`, `PIN_CONFIG_LEVEL`; fixed: muxing to a peripheral now enables the input buffer |
 | `ox64/crypto-seceng` | HW RNG / crypto engine | ported |
 | `ox64/firmware-m0-loader` | M0 firmware loader | ported |
 | `ox64/dts-bl808` | bl808.dtsi, Ox64 + M1s DTS (on top of mailbox-ipc for its header) | ported |
+| `ox64/i2c-bflb` | **new:** I2C driver for the D0 I2C2/I2C3 + binding + DTS (I2C2 on Ox64 pins 27/26), on top of dts-bl808 | written here; builds clean, checkpatch clean; not yet board-tested |
 | `ox64/integration` | `origin/master` + merge of all `ox64/*` | **builds clean, 0 warnings; not yet boot-tested** |
 | `ox64-ref/openbouffalo-v6.5` | the untouched stack on v6.5 | known-good reference |
 
@@ -86,6 +87,13 @@ Upstream-readiness checks:
 ./ox64 kernel checkpatch serial-bflb        # checkpatch.pl on each commit of the topic
 ./ox64 kernel check                         # dt_binding_check + dtbs_check for the Ox64 DTB
 ```
+
+`./ox64 kernel config` appends `scripts/kernel-ox64.config` to the OpenBouffalo
+defconfig. Add the options for each new driver there.
+
+New topics that are not part of the OpenBouffalo patch set (like
+`ox64/i2c-bflb`) are not listed in `topics.conf`. `integrate` merges every
+`ox64/*` branch anyway.
 
 Other kernel commands:
 - `./ox64 kernel topics [base]` rebuilds topics from the patches on a new base. Existing branches are kept unless `FORCE=1`.
@@ -108,6 +116,19 @@ Step-by-step board testing guide: [TESTING.md](TESTING.md)
   vendor prefix is not registered; unit addresses like `@0x200008C4` are not valid DT style;
   `pine64,ox64` / `bflb,bl808` have no board binding.
 - The commits marked WIP (mailbox) and the ones without Signed-off-by need cleanup before any submission.
+- I2C:
+  - **Clock:** the I2C2/I2C3 input clock (MM peripheral bus, 160 MHz) is a
+    fixed-clock placeholder. Without an MM_GLB clock driver the bus can't go
+    below ~156 kHz, so the Ox64 uses 400 kHz.
+  - **Pull-ups:** the pinctrl driver has no pinconf ops, so internal pull-ups
+    can't be set from DT. Use external pull-ups.
+  - **MCU-side controllers:** I2C0/I2C1 would need the M0 firmware to forward
+    their IRQs.
+  - **MAINTAINERS:** no entry yet. MAINTAINERS belongs to `soc-bouffalolab`,
+    and an entry next to the UART one would conflict when merging.
+- Before submitting upstream, replace the `Co-Authored-By:` trailers on the new
+  commits with the tag the kernel's AI-assistance rules ask for
+  (checkpatch flags it as non-standard).
 - Not started anywhere: USB, Ethernet (EMAC), Wi-Fi/BLE in Linux (today via M0 firmware), camera, audio, display.
 
 ## Notes
