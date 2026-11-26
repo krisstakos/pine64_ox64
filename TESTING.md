@@ -82,6 +82,7 @@ one build directory.
 | `gpiodetect; gpioinfo`, and blink a pin with `gpioset` | `pinctrl-gpio-bflb` |
 | `head -c 16 /dev/hwrng \| xxd` | `crypto-seceng` |
 | `dmesg \| grep -i -E "bflb\|m0"` | `firmware-m0-loader` |
+| Host mode: plug a USB stick in (via an OTG adapter/powered hub); `dmesg` shows "new high-speed USB device", `/dev/sda` appears | `usb-bflb` |
 | `ls /sys/class/spi_master/` shows the 30008000.spi controller; loopback with `spidev_test` (see SPI notes) | `spi-bflb` |
 | `ls /sys/bus/i2c/devices/` shows `i2c-2` (30003000.i2c, numbered by the DT alias). With a sensor on pins 27 (SCL) / 26 (SDA) + 3.3 V pull-ups: `i2cdetect -y -r 2`, `i2cget -y 2 <addr> <reg>` (needs i2c-tools in the rootfs) | `i2c-bflb` (+ `pinctrl-gpio-bflb` input-enable fix) |
 
@@ -95,6 +96,35 @@ one build directory.
 - **Find the faulty driver:** disable one driver at a time with
   `./ox64 kernel menuconfig`. A fix then goes on that feature's own
   `ox64/<topic>` branch, followed by `./ox64 kernel integrate`.
+
+## USB notes
+
+- **Interrupt:** the controller's interrupt comes through the MCU
+  interrupt mirror (`m0ic`, hwirq 21). It shows up in `/proc/interrupts`
+  as soon as the driver probes. No count increase on plug-in means the
+  interrupt isn't arriving.
+- **Host mode (default):**
+  - Plug in a USB stick and check that `dmesg` shows enumeration and
+    `/dev/sda`.
+  - "timeout waiting for VBUS to enable" in `dmesg` means the controller
+    sees no VBUS. Power the device externally (powered hub).
+- **Client mode:**
+  - Set `dr_mode = "peripheral"` in `&usb` in `bl808-pine64-ox64.dts` and
+    rebuild the DTB.
+  - Connect the board to a PC, then create a serial gadget:
+    ```
+    mount -t configfs none /sys/kernel/config
+    cd /sys/kernel/config/usb_gadget && mkdir g1 && cd g1
+    echo 0x1d6b > idVendor; echo 0x0104 > idProduct
+    mkdir strings/0x409 && echo Ox64 > strings/0x409/product
+    mkdir functions/acm.usb0 configs/c.1
+    ln -s functions/acm.usb0 configs/c.1/
+    ls /sys/class/udc > UDC
+    ```
+  - The PC should get `/dev/ttyACM0`, and the board `/dev/ttyGS0`.
+  - For networking, use `ecm.usb0` instead of `acm.usb0`.
+- **Role check:** bit 5 of `0x2000e500` (`devmem 0x2000e500`) is 0 in host
+  mode and 1 in client mode.
 
 ## SPI notes
 
