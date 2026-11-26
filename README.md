@@ -184,10 +184,18 @@ cfg80211 **fullmac** driver. It replaces Bouffalo Lab's out-of-tree
 - Scans: the firmware has no "done" event, so results are read 4 s after the
   start. Its records hold no IEs, so SSID/rates/DS/RSN/WPA IEs are built from
   its auth/cipher summary.
-- Not yet: AP mode (the firmware supports it; to be added through
-  `add_virtual_intf`), monitor mode, power save, and moving the doorbells
-  onto the mailbox framework (the `ox64/mailbox-ipc` driver is only an irq
-  domain today).
+- AP mode: `iw dev wlan0 interface add ap0 type __ap` (or retype `wlan0`
+  while it is down) and run hostapd on it. The firmware runs the AP: beacons,
+  association and the WPA2 4-way handshake, so the driver advertises an AP SME
+  and AP PSK offload. Only open and WPA2-PSK/CCMP work. hostapd must pass the
+  PSK (`wpa_psk_file`/`wpa_passphrase` are fine; it sends the PMK). There is no
+  hidden SSID, only 20 MHz, and channels 1-13. STA + AP run at the same time
+  only on the station's channel. The AP has its own firmware MAC. Station
+  join/leave is polled every 2 s (`iw dev ap0 station dump`). Single stations
+  cannot be kicked. Run udhcpd on the AP interface.
+- Not yet: monitor mode, power save, and moving the doorbells onto the
+  mailbox framework (the `ox64/mailbox-ipc` driver is only an irq domain
+  today).
 
 Board test plan (first boot):
 
@@ -200,6 +208,31 @@ wpa_passphrase <ssid> <pass> > /etc/wpa.conf; wpa_supplicant -B -i wlan0 -c /etc
 udhcpc -i wlan0; ping -c3 1.1.1.1
 iw dev wlan0 link                           # signal from the firmware link status
 ```
+
+AP test (needs hostapd in the rootfs: `BR2_PACKAGE_HOSTAPD=y`; udhcpd is in busybox):
+
+```bash
+iw dev wlan0 interface add ap0 type __ap
+cat > /etc/hostapd-ap0.conf <<'CONF'
+interface=ap0
+driver=nl80211
+ssid=ox64
+hw_mode=g
+channel=6
+wpa=2
+wpa_key_mgmt=WPA-PSK
+rsn_pairwise=CCMP
+wpa_passphrase=ox64ox64ox64
+CONF
+hostapd -B /etc/hostapd-ap0.conf
+ip addr add 192.168.4.1/24 dev ap0; udhcpd /etc/udhcpd-ap0.conf
+iw dev ap0 station dump                     # phone shows up within ~2 s
+```
+
+Open AP questions for the board: whether hostapd accepts a driver that never
+sends it management frames (it should, with the device AP SME), whether the
+firmware takes a 64-hex-digit PSK as the AP password, and how STA + AP behave
+when hostapd asks for a channel other than the station's.
 
 Open question for the board: the firmware also runs its own DHCP client.
 Its lease shows up in debugfs. Check whether `udhcpc` on Linux gets the same
