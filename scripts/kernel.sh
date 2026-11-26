@@ -178,9 +178,11 @@ case "${1:-help}" in
     if grep -q '^config ARCH_BOUFFALOLAB' "$KSRC/arch/riscv/Kconfig.socs" 2>/dev/null; then
         echo "CONFIG_ARCH_BOUFFALOLAB=y" >> "$KOUT/.config"
     fi
+    # options for the drivers developed here (see scripts/kernel-ox64.config)
+    cat /work/scripts/kernel-ox64.config >> "$KOUT/.config"
     kmake olddefconfig
     for opt in ARCH_BOUFFALOLAB SOC_BOUFFALOLAB SERIAL_BFLB SERIAL_BFLB_CONSOLE MMC_SDHCI_BFLB \
-               PINCTRL_BFLB_GPIO BFLB_IPC; do
+               PINCTRL_BFLB_GPIO BFLB_IPC I2C_BFLB I2C_CHARDEV; do
         printf '  %-22s %s\n' "$opt" "$(grep -E "^(# )?CONFIG_$opt[= ]" "$KOUT/.config" | head -1)"
     done
     ;;
