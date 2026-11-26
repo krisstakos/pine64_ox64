@@ -15,7 +15,21 @@ case "${1:-build}" in
   build)
     defconfig="${2:-pine64_ox64_defconfig}"
     if [ ! -f "$OUT/.config" ] || [ "$(cat "$OUT/.ox64_defconfig" 2>/dev/null)" != "$defconfig" ]; then
-        brmake "$defconfig"
+        # buildroot_bouffalo's defconfigs (since Oct 2023) use the RISC-V ISA option
+        # names of buildroot >= 2023.02 (BR2_RISCV_ISA_RVM ...). On the pinned
+        # 2022.11.x those are hidden and silently dropped, which yields an lp64
+        # soft-float userspace that cannot link against the lp64d Xuantie toolchain.
+        # Translate them to the 2022.11 names (BR2_RISCV_ISA_CUSTOM_RVM ...).
+        src="$EXT/configs/$defconfig"
+        if [ -f "$src" ] && grep -q '^config BR2_RISCV_ISA_CUSTOM_RVM' "$BR/arch/Config.in.riscv"; then
+            sed -E 's/^BR2_RISCV_ISA_RV([MAFDC])=y/BR2_RISCV_ISA_CUSTOM_RV\1=y/' "$src" > "$OUT/ox64_defconfig"
+            brmake defconfig BR2_DEFCONFIG="$OUT/ox64_defconfig"
+        else
+            brmake "$defconfig"
+        fi
+        for opt in $(grep -oE '^BR2_RISCV_ABI_[A-Z0-9]+' "${src:-/dev/null}" 2>/dev/null); do
+            grep -q "^$opt=y" "$OUT/.config" || { echo "!! $opt from $defconfig was dropped by kconfig"; exit 1; }
+        done
         echo "$defconfig" > "$OUT/.ox64_defconfig"
     fi
     brmake -j"$(nproc)"
