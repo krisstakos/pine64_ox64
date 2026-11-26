@@ -102,12 +102,26 @@ build_topic() {
     fi
 }
 
+# Topics that touch the same lines (e.g. a new compatible in a shared
+# binding) conflict on every integrate. git rerere records a resolution the
+# first time it is made by hand and replays it on later integrates.
 integrate() {
     local base=$1 prefix=$2 b
+    g config rerere.enabled true
+    g config rerere.autoUpdate true
     g checkout -q -B "$prefix/integration" "$base"
     for b in $(g for-each-ref --format='%(refname:short)' "refs/heads/$prefix/" | grep -v "^$prefix/integration$"); do
         echo ">> merging $b"
-        g merge -q --no-ff --no-edit -m "Merge topic $b" "$b"
+        g merge -q --no-ff --no-edit -m "Merge topic $b" "$b" && continue
+        if [ -z "$(g diff --name-only --diff-filter=U)" ]; then
+            echo ">> $b: conflict resolved from the rerere cache"
+            g commit -q --no-edit
+        else
+            echo "!! conflict merging $b into $prefix/integration. In src/linux:"
+            echo "!!   fix the files, git add them, git commit --no-edit"
+            echo "!!   (rerere records the fix), then rerun: ./ox64 kernel integrate"
+            exit 1
+        fi
     done
 }
 
