@@ -1,0 +1,205 @@
+#!/usr/bin/env bash
+# Kernel workflow for BL808 / Ox64. Runs inside the container.
+#
+# Mainline Linux has no Bouffalo Lab support. The OpenBouffalo patch stack
+# (written for v6.5) is split into one topic branch per feature
+# (scripts/topics.conf), forward-ported onto mainline, and merged into
+# ox64/integration for building and booting.
+set -euo pipefail
+. /work/scripts/versions.sh
+git config --global --add safe.directory '*'
+
+KSRC=/work/src/linux
+KOUT=/work/out/kernel-build
+DEST=/work/out/kernel
+PATCHES=/work/src/buildroot_bouffalo/board/pine64/ox64/patches/linux
+DEFCONFIG=/work/src/buildroot_bouffalo/board/pine64/ox64/linux_defconfig
+TOPICS=/work/scripts/topics.conf
+REF_BRANCH=ox64-ref/openbouffalo-${LINUX_OB_BASE}
+DTB=bouffalolab/bl808-pine64-ox64.dtb
+
+kmake() { make -C "$KSRC" O="$KOUT" ARCH=riscv CROSS_COMPILE=riscv64-linux-gnu- "$@"; }
+g() { git -C "$KSRC" "$@"; }
+
+usage() {
+cat <<EOF
+./ox64 kernel <subcommand>
+
+Branches (in src/linux):
+  $REF_BRANCH   whole OpenBouffalo stack on $LINUX_OB_BASE (known-good reference)
+  ox64/<topic>         one feature per branch (see scripts/topics.conf)
+  ox64/integration     base + all ox64/* topics merged; this is what you build
+
+  reference            create $REF_BRANCH
+  topics [base] [topic...]
+                       (re)create topic branches from the OpenBouffalo patches on
+                       <base> (default origin/master). Existing branches are kept
+                       unless FORCE=1. On a conflict the topic is skipped and listed;
+                       rerun with that single topic to resolve it by hand.
+  new-topic <name> [parent]
+                       start a new feature branch ox64/<name> from the base (or ox64/<parent>)
+  list                 show topic branches and how far ahead of base they are
+  integrate [base]     rebuild ox64/integration = base + merge of every ox64/* topic
+  verify               build topics on $LINUX_OB_BASE and check they equal the reference
+
+  checkpatch <topic>   run checkpatch.pl on the commits of ox64/<topic> (upstream readiness)
+  config | menuconfig | build | check | make <args>
+                       configure/build the checked-out tree -> out/kernel/
+EOF
+}
+
+ensure_sources() {
+    [ -d "$KSRC/.git" ] || /work/scripts/fetch.sh linux
+    [ -d "$PATCHES" ] || /work/scripts/fetch.sh buildroot
+}
+
+ensure_clean() {
+    if [ -d "$KSRC/.git/rebase-apply" ] || ! g diff --quiet HEAD; then
+        echo "!! src/linux has uncommitted changes or a git am in progress; finish or stash it first"; exit 1
+    fi
+}
+
+# topic_line <topic> -> "<topic> <parent> <paths...>"
+topic_line() { grep -E "^$1[[:space:]]" "$TOPICS"; }
+all_topics() { grep -vE '^\s*(#|$)' "$TOPICS" | awk '{print $1}'; }
+
+# patches that touch any of the given paths
+patches_for() {
+    local p f path
+    for p in "$PATCHES"/*.patch; do
+        for f in $(grep '^+++ b/' "$p" | sed 's|^+++ b/||'); do
+            for path in "$@"; do
+                if [[ "$f" == "$path" || "$f" == "$path"/* ]]; then echo "$p"; continue 3; fi
+            done
+        done
+    done
+}
+
+# build_topic <topic> <base> <prefix>
+build_topic() {
+    local topic=$1 base=$2 prefix=$3 line parent paths start include=()
+    line=$(topic_line "$topic") || { echo "unknown topic $topic"; return 1; }
+    read -r _ parent paths <<<"$line"
+    if [ "$parent" = "-" ]; then start=$base; else start=$prefix/$parent; fi
+    if ! g rev-parse -q --verify "$start" >/dev/null; then
+        echo "!! $prefix/$topic needs $start, which does not exist yet; skipping"
+        FAILED+=("$topic"); return 0
+    fi
+    if g rev-parse -q --verify "$prefix/$topic" >/dev/null && [ "${FORCE:-0}" != 1 ]; then
+        echo "   $prefix/$topic exists, keeping it (FORCE=1 to recreate)"; return 0
+    fi
+    for p in $paths; do include+=(--include="$p" --include="$p/*"); done
+    mapfile -t pl < <(patches_for $paths)
+    echo ">> $prefix/$topic: ${#pl[@]} patches onto $start"
+    g checkout -q -B "$prefix/$topic" "$start"
+    if ! g am -q -3 "${include[@]}" "${pl[@]}"; then
+        if [ "${INTERACTIVE:-0}" = 1 ]; then
+            echo "!! conflict in $prefix/$topic. Resolve in src/linux, then: git am --continue"
+            exit 1
+        fi
+        g am --abort; g checkout -q "$start"; g branch -D "$prefix/$topic" >/dev/null
+        FAILED+=("$topic")
+    fi
+}
+
+integrate() {
+    local base=$1 prefix=$2 b
+    g checkout -q -B "$prefix/integration" "$base"
+    for b in $(g for-each-ref --format='%(refname:short)' "refs/heads/$prefix/" | grep -v "^$prefix/integration$"); do
+        echo ">> merging $b"
+        g merge -q --no-ff --no-edit -m "Merge topic $b" "$b"
+    done
+}
+
+case "${1:-help}" in
+  reference)
+    ensure_sources; ensure_clean
+    if g rev-parse -q --verify "$REF_BRANCH" >/dev/null; then echo ">> $REF_BRANCH exists"; exit 0; fi
+    g checkout -q -b "$REF_BRANCH" "$LINUX_OB_BASE"
+    g am -q -3 "$PATCHES"/*.patch
+    echo ">> $REF_BRANCH: $(g rev-list --count "$LINUX_OB_BASE..$REF_BRANCH") commits on $LINUX_OB_BASE"
+    ;;
+  topics)
+    ensure_sources; ensure_clean
+    base="${2:-origin/master}"; shift $(( $# >= 2 ? 2 : 1 ))
+    prefix=${PREFIX:-ox64}
+    FAILED=()
+    topics=("$@"); [ ${#topics[@]} -gt 0 ] || mapfile -t topics < <(all_topics)
+    [ ${#topics[@]} -eq 1 ] && INTERACTIVE=${INTERACTIVE:-1}
+    for t in "${topics[@]}"; do build_topic "$t" "$base" "$prefix"; done
+    if [ ${#FAILED[@]} -gt 0 ]; then
+        echo "!! did not apply cleanly on $base: ${FAILED[*]}"
+        echo "   forward-port each one by hand: ./ox64 kernel topics $base <topic>"
+        exit 1
+    fi
+    echo ">> all topics applied on $base"
+    ;;
+  new-topic)
+    ensure_clean
+    name=${2:?name}; parent=${3:-}
+    start=${parent:+ox64/$parent}; start=${start:-${BASE:-origin/master}}
+    g checkout -b "ox64/$name" "$start"
+    echo ">> on ox64/$name (from $start). Commit there, then ./ox64 kernel integrate"
+    ;;
+  list)
+    base=${2:-origin/master}
+    for b in $(g for-each-ref --format='%(refname:short)' refs/heads/ox64/ refs/heads/ox64-ref/); do
+        printf '%-32s %4s commits ahead of %s\n' "$b" "$(g rev-list --count "$base..$b" 2>/dev/null || echo ?)" "$base"
+    done
+    ;;
+  integrate)
+    ensure_clean
+    integrate "${2:-origin/master}" ox64
+    echo ">> ox64/integration checked out; now: ./ox64 kernel build"
+    ;;
+  verify)
+    ensure_sources; ensure_clean
+    "$0" reference
+    PREFIX=ox64-verify FORCE=1 INTERACTIVE=0 "$0" topics "$LINUX_OB_BASE"
+    integrate "$LINUX_OB_BASE" ox64-verify
+    if g diff --quiet "$REF_BRANCH" ox64-verify/integration; then
+        echo ">> OK: topic split reproduces the OpenBouffalo tree exactly"
+    else
+        echo "!! topic split differs from reference:"; g diff --stat "$REF_BRANCH" ox64-verify/integration; exit 1
+    fi
+    ;;
+  checkpatch)
+    t=${2:?topic}; base=${BASE:-origin/master}
+    cd "$KSRC"
+    for c in $(git rev-list --reverse "$base..ox64/$t"); do
+        echo "=== $(git log -1 --format='%h %s' "$c")"
+        git format-patch -1 --stdout "$c" | ./scripts/checkpatch.pl --no-tree -q - || true
+    done
+    ;;
+  config)
+    mkdir -p "$KOUT"
+    cp "$DEFCONFIG" "$KOUT/.config"
+    # mainline renamed SOC_* -> ARCH_* (v6.7); set both so either tree works
+    if grep -q '^config ARCH_BOUFFALOLAB' "$KSRC/arch/riscv/Kconfig.socs" 2>/dev/null; then
+        echo "CONFIG_ARCH_BOUFFALOLAB=y" >> "$KOUT/.config"
+    fi
+    kmake olddefconfig
+    for opt in ARCH_BOUFFALOLAB SOC_BOUFFALOLAB SERIAL_BFLB SERIAL_BFLB_CONSOLE MMC_SDHCI_BFLB \
+               PINCTRL_BFLB_GPIO BFLB_IPC; do
+        printf '  %-22s %s\n' "$opt" "$(grep -E "^(# )?CONFIG_$opt[= ]" "$KOUT/.config" | head -1)"
+    done
+    ;;
+  menuconfig) kmake menuconfig ;;
+  build)
+    [ -f "$KOUT/.config" ] || "$0" config
+    kmake -j"$(nproc)" Image dtbs modules
+    rm -rf "$DEST"; mkdir -p "$DEST"
+    kmake INSTALL_MOD_PATH="$DEST/modules" modules_install >/dev/null
+    cp "$KOUT/arch/riscv/boot/Image" "$DEST/"
+    cp "$KOUT/arch/riscv/boot/dts/$DTB" "$DEST/" 2>/dev/null \
+        || echo "!! $DTB not built (no BL808 DT in this tree?)"
+    echo ">> kernel $(kmake -s kernelrelease) from branch $(g branch --show-current) -> out/kernel"
+    ls -la "$DEST"
+    ;;
+  check)
+    kmake dt_binding_check DT_SCHEMA_FILES=bouffalolab || true
+    kmake CHECK_DTBS=y "$DTB"
+    ;;
+  make) shift; kmake "$@" ;;
+  help|*) usage ;;
+esac

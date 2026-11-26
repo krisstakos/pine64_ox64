@@ -1,0 +1,95 @@
+# Testing on the Ox64 board
+
+Test in three stages, so that if something fails you know which layer caused it:
+
+1. **Prebuilt 2023 release:** proves the wiring, flashing and SD card work.
+2. **Reference kernel (6.5):** proves our build setup and the SD-card update step work.
+3. **Mainline kernel (`ox64/integration`):** the actual new work.
+
+None of the board-side scripts (`flash`, `sdcard`, `sd-kernel`) had run on real
+hardware when this was written, so stage 1 tests them too.
+
+## What you need
+
+- **A 3.3 V USB-UART adapter.** Two is easier: flashing and the Linux console use different pins.
+  - **Flashing:** GPIO14 = TX (pin 1), GPIO15 = RX (pin 2).
+  - **Linux console:** GPIO16 = TX (pin 32), GPIO17 = RX (pin 31), at 2,000,000 baud.
+  - Cross TX↔RX and connect GND.
+  - The Pine64 docs say FT232RL adapters and the Pine64 JTAG adapter don't work
+    for flashing. CP2102, FT232H or a Pico running the ox64-uart firmware do.
+- **The 16 MB flash version of the Ox64.** It's the one with the microSD slot.
+  The firmware is written at 8 MB, so the 2 MB version can't run Linux.
+- **A microSD card.** Its contents will be erased.
+
+## Stage 1: known-good baseline
+
+```bash
+cd pine64_0x64
+./ox64 prebuilt                     # downloads to out/prebuilt/ (skip if already there)
+
+# Bootloader mode: hold BOOT, plug in USB power, release BOOT
+./ox64 flash /dev/ttyUSB0           # M0 + D0 lowload + OpenSBI/U-Boot
+#   if it fails to handshake:  FLASHER=blisp ./ox64 flash /dev/ttyUSB0
+
+lsblk                               # find the SD card, e.g. /dev/sdb
+./ox64 sdcard out/prebuilt/pine64_ox64_full_defconfig/sdcard-pine64_ox64_full_defconfig.img.xz /dev/sdX
+
+./ox64 console /dev/ttyUSB1         # Linux console adapter
+```
+
+Put the card in and power-cycle without BOOT held. You should see OpenSBI, then
+U-Boot, then Linux. Log in as `root`; buildroot sets no password.
+
+Notes:
+- `flash` uses the lowload we built (identical to the release apart from the
+  build date) plus the release's `bl808-firmware.bin`.
+- `sdcard` asks you to retype the device path and refuses system disks and
+  anything over 256 GB.
+
+## Stage 2: reference kernel 6.5 built by us
+
+```bash
+git -C src/linux checkout ox64-ref/openbouffalo-v6.5
+./ox64 kernel config && ./ox64 kernel build
+
+# keep the release kernel so you can go back (the boot partition is p2)
+sudo mount /dev/sdX2 /mnt && sudo cp /mnt/Image /mnt/Image.release && sudo umount /mnt
+
+./ox64 sd-kernel /dev/sdX           # copies Image + DTB to p2 and modules to p3
+```
+
+Boot it; `uname -r` should show `6.5.0-…`.
+
+## Stage 3: mainline
+
+```bash
+git -C src/linux checkout ox64/integration
+./ox64 kernel config && ./ox64 kernel build
+./ox64 sd-kernel /dev/sdX
+```
+
+Boot it; `uname -r` should show `7.4.0-rc4-…` (or newer if you have rebased).
+Run `config` again every time you switch branches, because both kernels share
+one build directory.
+
+## What to check on the board, per topic branch
+
+| Check | Branch it tests |
+|---|---|
+| Boot messages appear at all (earlycon), then the console takes over | `serial-bflb`, `dts-bl808` |
+| Root filesystem mounts from SD; `dmesg \| grep -i mmc` | `mmc-sdhci-bflb` |
+| `cat /proc/interrupts` shows the bflb / mboxic entries | `irqchip-bflb-mcu`, `mailbox-ipc` |
+| `gpiodetect; gpioinfo`, and blink a pin with `gpioset` | `pinctrl-gpio-bflb` |
+| `head -c 16 /dev/hwrng \| xxd` | `crypto-seceng` |
+| `dmesg \| grep -i -E "bflb\|m0"` | `firmware-m0-loader` |
+
+## If mainline doesn't boot
+
+- **Save the full log:** `picocom -b 2000000 -g boot.log /dev/ttyUSB1`. Most
+  likely the hang shows which driver caused it.
+- **Get back to a working system:** put the SD card in your PC and run
+  `./ox64 sd-kernel` with the reference kernel, or rename `Image.release` back
+  to `Image`.
+- **Find the faulty driver:** disable one driver at a time with
+  `./ox64 kernel menuconfig`. A fix then goes on that feature's own
+  `ox64/<topic>` branch, followed by `./ox64 kernel integrate`.

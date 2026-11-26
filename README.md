@@ -1,0 +1,119 @@
+# Pine64 Ox64 (Bouffalo Lab BL808) — Linux development environment
+
+Everything that compiles runs in the `ox64-dev` Docker image (Ubuntu 22.04).
+Only serial-port and SD-card access run on the host. Everything goes through `./ox64`.
+
+```
+./ox64 help            # all commands
+./ox64 kernel help     # kernel / topic-branch workflow
+```
+
+## Layout
+
+| Path | What |
+|---|---|
+| `ox64` | wrapper; runs scripts in the container with the repo mounted at `/work` |
+| `docker/Dockerfile` | toolchains: riscv64-linux-gnu (kernel), T-Head riscv64-unknown-elf 10.2 (M0/D0 firmware), blisp, dtschema |
+| `scripts/` | `fetch`, `kernel`, `buildroot`, `lowload`, `flash`, `sdcard`, `prebuilt`, `versions.sh` (pins), `topics.conf` |
+| `src/` | sources (gitignored): `linux` (mainline), `buildroot` 2022.11.1, `buildroot_bouffalo`, `OBLFR`, `bl_mcu_sdk` |
+| `out/` | build results: `kernel/`, `firmware/`, `images/`, `prebuilt/` |
+| `cache/` | buildroot downloads and ccache, container `$HOME` |
+
+## How the board boots (and what each piece is)
+
+```
+SPI flash 0x000000  m0_lowload   (E907 core)  forwards peripheral IRQs to D0     <- ./ox64 lowload
+SPI flash 0x100000  d0_lowload   (C906 core)  loads OpenSBI + U-Boot into RAM    <- ./ox64 lowload
+SPI flash 0x800000  bl808-firmware.bin = OpenSBI + U-Boot + DTB                  <- ./ox64 buildroot
+microSD  p1 swap | p2 boot (vfat: Image, *.dtb, extlinux) | p3 rootfs (ext4)       <- buildroot / ./ox64 kernel
+```
+
+## Quick start
+
+```bash
+./ox64 image                      # build the Docker image (done once)
+./ox64 fetch                      # clone all sources at pinned versions
+
+# Option A, fast: prebuilt OpenBouffalo v1.0.1 release (March 2023)
+./ox64 prebuilt
+# Option B, full build from source (~45-60 min the first time)
+./ox64 buildroot                  # or: ./ox64 buildroot pine64_ox64_full_defconfig
+./ox64 lowload                    # M0/D0 firmware
+
+# Flash the SPI NOR: hold BOOT, plug in / reset, release. UART on GPIO14/15 (pins 1/2)
+./ox64 flash /dev/ttyUSB0         # FLASHER=blisp to use blisp instead of BLFlashCommand
+# SD card (DESTRUCTIVE, asks for confirmation; refuses system / >256 GB disks)
+./ox64 sdcard out/images/sdcard.img /dev/sdX
+# Linux console: GPIO16/17 (pins 32/31) @ 2000000 baud
+./ox64 console /dev/ttyUSB1
+```
+
+## Kernel work: one topic branch per feature
+
+Mainline Linux (7.4) has **no** Bouffalo Lab support. OpenBouffalo carries 31
+patches on v6.5. Here they are split **by path** into one branch per feature
+(`scripts/topics.conf`). `git am --include` keeps the original authors and
+messages. The topics own disjoint files, so they merge without conflicts.
+
+| Branch | Content | State on mainline |
+|---|---|---|
+| `ox64/soc-bouffalolab` | `ARCH_BOUFFALOLAB` Kconfig, MAINTAINERS | forward-ported (SOC_→ARCH_ rename) |
+| `ox64/serial-bflb` | UART driver + binding | ported: void `remove`, `PORT_GENERIC` |
+| `ox64/mailbox-ipc` | M0↔D0 IPC mailbox / irq domain | ported: `irq_domain_create_tree`, void `remove` |
+| `ox64/irqchip-bflb-mcu` | MCU interrupt controller | ported: `irq_domain_create_linear` |
+| `ox64/mmc-sdhci-bflb` | SD card host | ported: managed sdhci-pltfm, managed clock |
+| `ox64/pinctrl-gpio-bflb` | GPIO / pinctrl | ported: int `.set`, `pinctrl_gpio_request(gc, off)`, `PIN_CONFIG_LEVEL` |
+| `ox64/crypto-seceng` | HW RNG / crypto engine | ported |
+| `ox64/firmware-m0-loader` | M0 firmware loader | ported |
+| `ox64/dts-bl808` | bl808.dtsi, Ox64 + M1s DTS (on top of mailbox-ipc for its header) | ported |
+| `ox64/integration` | `origin/master` + merge of all `ox64/*` | **builds clean, 0 warnings; not yet boot-tested** |
+| `ox64-ref/openbouffalo-v6.5` | the untouched stack on v6.5 | known-good reference |
+
+Typical loop:
+
+```bash
+./ox64 kernel new-topic usb-bflb            # new feature = new branch (from origin/master)
+./ox64 shell                                # edit in src/linux, git commit -s on ox64/usb-bflb
+./ox64 kernel integrate                     # rebuild ox64/integration from all topics
+./ox64 kernel build                         # -> out/kernel/{Image,bl808-pine64-ox64.dtb,modules}
+./ox64 sd-kernel /dev/sdX                   # copy Image/DTB/modules onto the SD card (host, sudo)
+./ox64 console                              # boot and watch
+```
+
+Upstream-readiness checks:
+
+```bash
+./ox64 kernel checkpatch serial-bflb        # checkpatch.pl on each commit of the topic
+./ox64 kernel check                         # dt_binding_check + dtbs_check for the Ox64 DTB
+```
+
+Other kernel commands:
+- `./ox64 kernel topics [base]` rebuilds topics from the patches on a new base. Existing branches are kept unless `FORCE=1`.
+- `./ox64 kernel verify` proves that the topic split equals the OpenBouffalo tree on v6.5.
+- `./ox64 kernel list` shows each topic branch and how far ahead of the base it is.
+
+When mainline moves: `git -C src/linux fetch`, then rebase each `ox64/<topic>`
+onto `origin/master` (one at a time), then `./ox64 kernel integrate`.
+
+## Known gaps / next steps
+
+Step-by-step board testing guide: [TESTING.md](TESTING.md)
+
+
+- **Boot-test `ox64/integration` on the board.** It compiles, but the drivers are
+  2023 WIP code and nobody has run them on 7.x. Use the
+  `ox64-ref/openbouffalo-v6.5` kernel as the known-good comparison.
+- Upstreaming to-do from `kernel check`: no binding schemas for `bflb,bl808-sdhci`,
+  `bflb,pinctrl`, `bflb-ipc`, `bflb,bl808-mcu-irq`, `bflb,seceng`; the `bflb`
+  vendor prefix is not registered; unit addresses like `@0x200008C4` are not valid DT style;
+  `pine64,ox64` / `bflb,bl808` have no board binding.
+- The commits marked WIP (mailbox) and the ones without Signed-off-by need cleanup before any submission.
+- Not started anywhere: USB, Ethernet (EMAC), Wi-Fi/BLE in Linux (today via M0 firmware), camera, audio, display.
+
+## Notes
+
+- Rootless Docker: container root = your user, so files stay owned by you. With
+  rootful Docker the wrapper runs as your uid instead.
+- `bouffalolab/toolchain_gcc_t-head_linux` master was emptied upstream; the image pins
+  commit `c4afe91` (GCC 10.2, which understands T-Head `-mtune=e907/c906`).
+- The OpenBouffalo README warns that BLDevCube ≥ 1.8.4 does not work. Use 1.8.3 if you flash with the GUI.

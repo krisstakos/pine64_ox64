@@ -1,0 +1,103 @@
+#!/usr/bin/env bash
+# Pine64 Ox64 (BL808) Linux dev helper. Everything that compiles runs inside
+# the ox64-dev Docker image; only serial/SD-card access runs on the host.
+set -euo pipefail
+
+TOP="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
+IMAGE="${OX64_IMAGE:-ox64-dev:latest}"
+PORT_DEFAULT="${OX64_PORT:-/dev/ttyUSB0}"
+
+usage() {
+cat <<EOF
+Usage: ./ox64 <command> [args]
+
+Environment
+  image                 Build the ox64-dev Docker image
+  shell                 Interactive shell in the container (repo mounted at /work)
+  run <cmd...>          Run a command in the container
+  fetch                 Clone/update all sources into src/ (pinned versions)
+  tools                 Copy blisp out of the image to tools/bin (for host flashing)
+  prebuilt [variant]    Download the OpenBouffalo v1.0.1 release images -> out/prebuilt
+
+Builds (in container)
+  buildroot [defconfig] Full OpenBouffalo build -> out/images
+                        (default pine64_ox64_defconfig; also pine64_ox64_full_defconfig)
+  br <make args>        Raw buildroot make, e.g. 'br menuconfig', 'br linux-rebuild'
+  lowload               Build M0/D0 lowload firmware (OBLFR) -> out/firmware
+  kernel <subcmd>       Kernel workflow, see './ox64 kernel help'
+
+Board (on host)
+  flash [port] [what]   Flash M0/D0 lowload + bl808-firmware.bin (what: all|lowload|firmware)
+                        FLASHER=blisp to use blisp instead of Bouffalo's BLFlashCommand
+  sdcard <img> <dev>    Write a full SD card image (DESTRUCTIVE, asks first)
+  sd-kernel <dev>       Copy out/kernel Image + DTB (+modules) onto an existing SD card
+  console [port]        Serial console at 2000000 baud (Linux console = GPIO16/17)
+
+Default serial port: $PORT_DEFAULT (override with OX64_PORT)
+EOF
+}
+
+is_rootless() { docker info -f '{{.SecurityOptions}}' 2>/dev/null | grep -q rootless; }
+
+docker_run() {
+    local tty_flags=(-i)
+    [ -t 0 ] && [ -t 1 ] && tty_flags=(-it)
+    local user_flags=()
+    # Rootless Docker maps container root to the host user already.
+    # With rootful Docker, run as the host uid so files stay owned by you.
+    if ! is_rootless; then
+        user_flags=(--user "$(id -u):$(id -g)")
+    fi
+    mkdir -p "$TOP/cache/home"
+    # pass your host git identity through (needed for git am / cherry-pick)
+    local gname gmail
+    gname=$(git config --global user.name 2>/dev/null || echo "ox64 dev")
+    gmail=$(git config --global user.email 2>/dev/null || echo "ox64@localhost")
+    docker run --rm "${tty_flags[@]}" "${user_flags[@]}" \
+        -e GIT_AUTHOR_NAME="$gname" -e GIT_COMMITTER_NAME="$gname" \
+        -e GIT_AUTHOR_EMAIL="$gmail" -e GIT_COMMITTER_EMAIL="$gmail" \
+        -v "$TOP:/work" -w /work \
+        -e HOME=/work/cache/home \
+        -e BR2_DL_DIR=/work/cache/br-dl \
+        -e BR2_CCACHE_DIR=/work/cache/br-ccache \
+        -e CCACHE_DIR=/work/cache/ccache \
+        "${OX64_DOCKER_ARGS[@]}" \
+        "$IMAGE" "$@"
+}
+OX64_DOCKER_ARGS=()
+
+need_image() {
+    docker image inspect "$IMAGE" >/dev/null 2>&1 || {
+        echo ">> Docker image $IMAGE missing, building it"; "$0" image; }
+}
+
+cmd="${1:-help}"; shift || true
+case "$cmd" in
+    image)   docker build -t "$IMAGE" "$TOP/docker" ;;
+    shell)   need_image; docker_run bash ;;
+    run)     need_image; docker_run "$@" ;;
+    fetch)   need_image; docker_run /work/scripts/fetch.sh "$@" ;;
+    buildroot) need_image; docker_run /work/scripts/buildroot.sh build "$@" ;;
+    br)      need_image; docker_run /work/scripts/buildroot.sh make "$@" ;;
+    lowload) need_image; docker_run /work/scripts/lowload.sh "$@" ;;
+    prebuilt) need_image; docker_run /work/scripts/prebuilt.sh "$@" ;;
+    kernel)  need_image; docker_run /work/scripts/kernel.sh "$@" ;;
+    tools)
+        need_image; mkdir -p "$TOP/tools/bin"
+        cid=$(docker create "$IMAGE"); docker cp "$cid:/usr/local/bin/blisp" "$TOP/tools/bin/blisp"; docker rm "$cid" >/dev/null
+        echo "blisp -> tools/bin/blisp" ;;
+    flash)   exec "$TOP/scripts/flash.sh" "${1:-$PORT_DEFAULT}" "${2:-all}" ;;
+    sdcard)  exec "$TOP/scripts/sdcard.sh" image "$@" ;;
+    sd-kernel) exec "$TOP/scripts/sdcard.sh" kernel "$@" ;;
+    console)
+        port="${1:-$PORT_DEFAULT}"
+        if command -v picocom >/dev/null; then exec picocom -b 2000000 "$port"
+        elif command -v tio >/dev/null; then exec tio -b 2000000 "$port"
+        else
+            echo "No picocom/tio on host, using the container (needs access to $port)"
+            OX64_DOCKER_ARGS=(--device "$port")
+            docker_run picocom -b 2000000 "$port"
+        fi ;;
+    help|-h|--help) usage ;;
+    *) echo "Unknown command: $cmd"; usage; exit 1 ;;
+esac
