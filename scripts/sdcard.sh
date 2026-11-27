@@ -2,7 +2,7 @@
 # SD card helpers. Run on the HOST (needs sudo for raw device / mount).
 #   sdcard.sh image  <sdcard.img[.xz]> <device>   write a full image (DESTRUCTIVE)
 #   sdcard.sh kernel <device>                      update Image/DTB/modules from out/kernel
-#   sdcard.sh rootfs <device>                      unpack out/images/rootfs.tar onto p3
+#   sdcard.sh rootfs <device>                      replace p3 with out/images/rootfs.tar (keeps /lib/modules)
 # OpenBouffalo layout: p1 = swap, p2 = boot (vfat: Image, DTBs, extlinux), p3 = rootfs (ext4)
 set -euo pipefail
 TOP="$(cd "$(dirname "$0")/.." && pwd)"
@@ -57,22 +57,28 @@ case "${1:-}" in
     rmdir "$mnt"; sync; echo "kernel updated on $dev"
     ;;
   rootfs)
-    # Unpack the buildroot rootfs over p3 without reformatting it: new
-    # packages appear, files buildroot owns are replaced, and everything else
-    # (kernel modules from sd-kernel, the boot partition with extlinux.conf)
-    # is kept.
+    # Replace the rootfs on p3 with out/images/rootfs.tar without
+    # reformatting: everything is deleted except /lib/modules (kernels from
+    # sd-kernel) and lost+found, then the tarball is unpacked. Unpacking over
+    # the old files instead would mix two builds' libraries, e.g. when the
+    # card still holds the prebuilt release. The boot partition
+    # (extlinux.conf) is not touched.
     dev=${2:?device}
     check_dev "$dev"
     tarball="$TOP/out/images/rootfs.tar"
     [ -f "$tarball" ] || { echo "no out/images/rootfs.tar, run ./ox64 buildroot"; exit 1; }
-    read -r -p "Unpack $(basename "$tarball") over the rootfs (p3) of $dev? [y/N] " ans
-    [ "$ans" = y ] || exit 1
+    echo "This DELETES everything on $(part "$dev" 3) except /lib/modules, then unpacks $(basename "$tarball")."
+    read -r -p "Type the device path to confirm: " ans
+    [ "$ans" = "$dev" ] || { echo "aborted"; exit 1; }
     unmount_all "$dev"
     mnt=$(mktemp -d)
     sudo mount "$(part "$dev" 3)" "$mnt"
+    [ -d "$mnt/lib" ] && [ -d "$mnt/etc" ] || { sudo umount "$mnt"; echo "$(part "$dev" 3) does not look like a rootfs"; exit 1; }
+    sudo find "$mnt" -mindepth 1 -maxdepth 1 ! -name lib ! -name lost+found -exec rm -rf {} +
+    sudo find "$mnt/lib" -mindepth 1 -maxdepth 1 ! -name modules -exec rm -rf {} +
     sudo tar -xpf "$tarball" --numeric-owner -C "$mnt"
     sudo umount "$mnt"
-    rmdir "$mnt"; sync; echo "rootfs updated on $dev"
+    rmdir "$mnt"; sync; echo "rootfs replaced on $dev"
     ;;
   *) echo "usage: $0 image <img> <dev> | kernel <dev> | rootfs <dev>"; exit 1 ;;
 esac

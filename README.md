@@ -110,8 +110,8 @@ defconfig. Add the options for each new driver there.
 `./ox64 buildroot` likewise appends `scripts/buildroot-ox64.config` (userspace
 for the new drivers, e.g. `iw`, `wpa_supplicant` and `hostapd` for Wi-Fi) to
 the buildroot defconfig whenever that file changes. `./ox64 sd-rootfs /dev/sdX`
-then unpacks the new rootfs over p3 without reformatting it, so the kernel
-modules and the boot partition stay as they are.
+then replaces the rootfs on p3 with it (no reformat). It keeps `/lib/modules`
+(the kernels from `sd-kernel`) and leaves the boot partition alone.
 
 New topics that are not part of the OpenBouffalo patch set (like
 `ox64/i2c-bflb`) are not listed in `topics.conf`. `integrate` merges every
