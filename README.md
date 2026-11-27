@@ -66,6 +66,8 @@ messages. The topics own disjoint files, so they merge without conflicts.
 | `ox64/crypto-seceng` | HW RNG / crypto engine | ported |
 | `ox64/firmware-m0-loader` | M0 firmware loader | ported |
 | `ox64/dts-bl808` | bl808.dtsi, Ox64 + M1s DTS (on top of mailbox-ipc for its header) | ported |
+| `ox64/dma-bflb` | **new:** dmaengine driver for the PL080-derived MCU DMA0/DMA1 (slave SG + cyclic) + binding + GLB syscon + DTS (DMA0, IRQ via `m0ic` 15), on top of dts-bl808 | written here; builds clean, checkpatch clean; not yet board-tested |
+| `ox64/i2s-bflb` | **new:** ASoC DAI driver for the MCU I2S controller + binding + DTS (I2S node, disabled; audio PLL placeholder clock), on top of dma-bflb | written here; builds clean, checkpatch clean; not yet board-tested |
 | `ox64/usb-bflb` | **new:** BL808 support for the mainline FOTG210 dual-role driver (PHY power-up + role from `dr_mode` via a PDS syscon) + bindings + DTS (USB-C port, host mode on Ox64), on top of dts-bl808 | written here; builds clean, checkpatch clean; not yet board-tested |
 | `ox64/spi-bflb` | **new:** SPI host driver for the D0 SPI1 + binding + GLB syscon + DTS (SPI1 on Ox64 pins 21/25/24, CS pin 22), on top of dts-bl808 | written here; builds clean, checkpatch clean; not yet board-tested |
 | `ox64/i2c-bflb` | **new:** I2C driver for the D0 I2C2/I2C3 + binding + DTS (I2C2 on Ox64 pins 27/26), on top of dts-bl808 | written here; builds clean, checkpatch clean; not yet board-tested |
@@ -146,6 +148,20 @@ Step-by-step board testing guide: [TESTING.md](TESTING.md)
   - **VBUS:** unverified whether the Ox64 supplies 5 V to a device on its
     USB-C port in host mode. Use a powered hub if a device doesn't show up.
   - **Clock:** the bus clock is the crystal as a placeholder.
+- DMA:
+  - **Controllers:** only DMA0 is described. DMA1 (4 channels, 0x20071000)
+    and the D0 DMA2 (for SPI1/I2C2/I2C3/UART3) aren't.
+  - **Assumption:** the M0 firmware doesn't use DMA0 itself.
+- I2S:
+  - **Status:** the node is disabled because the Ox64 has no codec. A
+    board/overlay enables it and muxes the pins (function `i2s`).
+  - **Formats:** S16_LE and S32_LE, 1-2 channels. No S24_LE or TDM yet.
+  - **Clock:** the audio PLL is a 442.368 MHz fixed-clock placeholder,
+    which makes the 8/16/32/48/96 kHz rates exact. The 44.1 kHz family
+    comes out 0.01-0.47% off. Anything more than 0.5% off is refused.
+  - **Unverified details:** the I2S-format framing (LJ + 1-bit offset +
+    inverted FS) and the L/R order in merged 16-bit stereo. See TESTING.md.
+  - **No MCLK output:** the GLB reference clock isn't routed to a pin.
 - Before submitting upstream, replace the `Co-Authored-By:` trailers on the new
   commits with the tag the kernel's AI-assistance rules ask for
   (checkpatch flags it as non-standard).

@@ -83,6 +83,8 @@ one build directory.
 | `head -c 16 /dev/hwrng \| xxd` | `crypto-seceng` |
 | `dmesg \| grep -i -E "bflb\|m0"` | `firmware-m0-loader` |
 | Host mode: plug a USB stick in (via an OTG adapter/powered hub); `dmesg` shows "new high-speed USB device", `/dev/sda` appears | `usb-bflb` |
+| `dmesg \| grep -i dma` shows the 2000c000.dma-controller probing; `ls /sys/class/dma/` lists dma0chan0..7 | `dma-bflb` |
+| With the test overlay from the I2S notes: `aplay -l` lists the card; BCLK/FS toggle on a scope during `speaker-test` | `i2s-bflb` (+ `dma-bflb`) |
 | `ls /sys/class/spi_master/` shows the 30008000.spi controller; loopback with `spidev_test` (see SPI notes) | `spi-bflb` |
 | `ls /sys/bus/i2c/devices/` shows `i2c-2` (30003000.i2c, numbered by the DT alias). With a sensor on pins 27 (SCL) / 26 (SDA) + 3.3 V pull-ups: `i2cdetect -y -r 2`, `i2cget -y 2 <addr> <reg>` (needs i2c-tools in the rootfs) | `i2c-bflb` (+ `pinctrl-gpio-bflb` input-enable fix) |
 
@@ -125,6 +127,60 @@ one build directory.
   - For networking, use `ecm.usb0` instead of `acm.usb0`.
 - **Role check:** bit 5 of `0x2000e500` (`devmem 0x2000e500`) is 0 in host
   mode and 1 in client mode.
+
+## I2S notes
+
+- **Check the audio PLL first.** The DT assumes 442.368 MHz:
+  - `devmem 0x20008768`: the low 19 bits (SDMIN) should be `0x161e5` with
+    the 40 MHz crystal.
+  - `devmem 0x20008754`: the low 7 bits (post divider) should be 1.
+  - If not, fix `clock-frequency` in `&aupll`, or every rate will be off.
+- **Pins:** BL808 I2S pin roles go by GPIO number mod 4:
+  BCLK = 0, FS = 1, DI = 2, DO = 3. This is inferred from the BL616 SDK
+  example; check it against the BL808 datasheet.
+  - GPIO28-31 (header pins 22, 21, 25, 24) give BCLK, FS, DI, DO, but
+    SPI1 uses them. Disable `&spi1` for the test.
+- **Test without a codec:**
+  - Add a simple-audio-card with the dummy S/PDIF codecs to
+    `bl808-pine64-ox64.dts`, rebuild the DTB, and make sure alsa-utils is in
+    the rootfs:
+    ```
+    / {
+            spdif_tx: spdif-tx { compatible = "linux,spdif-dit"; #sound-dai-cells = <0>; };
+            spdif_rx: spdif-rx { compatible = "linux,spdif-dir"; #sound-dai-cells = <0>; };
+            sound {
+                    compatible = "simple-audio-card";
+                    simple-audio-card,name = "ox64-i2s-test";
+                    simple-audio-card,format = "i2s";
+                    simple-audio-card,bitclock-master = <&cpu_dai>;
+                    simple-audio-card,frame-master = <&cpu_dai>;
+                    cpu_dai: simple-audio-card,cpu { sound-dai = <&i2s>; };
+                    simple-audio-card,codec { sound-dai = <&spdif_tx>, <&spdif_rx>; };
+            };
+    };
+    &pinctrl {
+            i2s_pins: i2s-pins { pins = "GPIO28", "GPIO29", "GPIO30", "GPIO31"; function = "i2s"; };
+    };
+    &spi1 { status = "disabled"; };
+    &i2s { pinctrl-names = "default"; pinctrl-0 = <&i2s_pins>; status = "okay"; };
+    ```
+  - `speaker-test -c 2 -r 48000 -F S16_LE -t sine`. On a scope, BCLK
+    (GPIO28) should be 1.536 MHz and FS (GPIO29) 48 kHz.
+  - `cat /proc/interrupts`: the `m0ic` 15 (DMA0) count should rise once per
+    period.
+- **Loopback:**
+  - Wire DO (GPIO31, pin 24) to DI (GPIO30, pin 25).
+  - Run `arecord -c 2 -r 48000 -f S16_LE -d 2 rec.wav` while
+    `speaker-test` runs, and check that the tone comes back.
+  - If left and right are swapped, the merged-stereo L/R order is wrong
+    (`BL808_I2S_FIFO_LR_EXCHG`).
+  - If samples are shifted by one bit, the I2S framing assumption is wrong.
+    Compare with `simple-audio-card,format = "left_j"`.
+- **Checklist:**
+  - Underruns or stalls with a rising interrupt count point at the DMA
+    residue.
+  - No interrupts at all: check `devmem 0x20000584` bit 12 (DMA0 clock
+    gate) and that `m0ic` 15 is unmasked.
 
 ## SPI notes
 
