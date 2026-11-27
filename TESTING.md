@@ -84,6 +84,7 @@ one build directory.
 | `dmesg \| grep -i -E "bflb\|m0"` | `firmware-m0-loader` |
 | Host mode: plug a USB stick in (via an OTG adapter/powered hub); `dmesg` shows "new high-speed USB device", `/dev/sda` appears | `usb-bflb` |
 | `ls /sys/class/spi_master/` shows the 30008000.spi controller; loopback with `spidev_test` (see SPI notes) | `spi-bflb` |
+| `ls /sys/class/pwm/` shows a pwmchip for 2000a400.pwm; drive channel 1 on GPIO26 (see PWM notes) and check it with a scope, logic analyser or an LED | `pwm-bflb` (+ `pinctrl-gpio-bflb` for the pin mux) |
 | `ls /sys/bus/i2c/devices/` shows `i2c-2` (30003000.i2c, numbered by the DT alias). With a sensor on pins 27 (SCL) / 26 (SDA) + 3.3 V pull-ups: `i2cdetect -y -r 2`, `i2cget -y 2 <addr> <reg>` (needs i2c-tools in the rootfs) | `i2c-bflb` (+ `pinctrl-gpio-bflb` input-enable fix) |
 
 ## If mainline doesn't boot
@@ -166,3 +167,29 @@ one build directory.
   - Every access returning `-ENXIO`: check the pull-ups and wiring first.
   - Every access timing out: the IRQ (PLIC 21) is probably not arriving;
     check `/proc/interrupts`.
+
+## PWM notes
+
+- **Pin:** the Ox64 DT routes channel 1 (positive output) to GPIO26. For an
+  LED, put a ~330 Ω resistor in series to ground.
+- **1 kHz, 25 % duty:**
+  ```
+  cd /sys/class/pwm/pwmchip0
+  echo 1 > export
+  echo 1000000 > pwm1/period
+  echo 250000 > pwm1/duty_cycle
+  echo 1 > pwm1/enable
+  ```
+  The counter runs from the 40 MHz crystal, so periods from 25 ns up to
+  about 107 s are possible.
+- **No output at all:**
+  - Check that the pin is muxed: in
+    `/sys/kernel/debug/pinctrl/*/pinmux-pins`, GPIO26 should belong to the
+    PWM device.
+  - Check the clock gate: `devmem 0x20000584` should have bit 20 set. If it
+    doesn't, the M0 firmware didn't enable the PWM clock. Set it by hand
+    with `devmem 0x20000584 32 $(( $(devmem 0x20000584) | 1<<20 ))`.
+  - `devmem 0x2000a440` (CONFIG0): bit 29 is 0 while the counter runs.
+- **Other channels:** enabling a second channel with a different period
+  fails with `EBUSY`. Disable all channels first to change the period.
+
