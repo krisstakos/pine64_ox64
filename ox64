@@ -31,6 +31,7 @@ Board (on host)
                         FLASHER=blisp to use blisp instead of Bouffalo's BLFlashCommand
   sdcard <img> <dev>    Write a full SD card image (DESTRUCTIVE, asks first)
   sd-kernel <dev>       Copy out/kernel Image + DTB (+modules) onto an existing SD card
+  sd-rootfs <dev>       Unpack out/images/rootfs.tar over the SD card's rootfs (p3)
   console [port]        Serial console at 2000000 baud (Linux console = GPIO16/17)
 
 Default serial port: $PORT_DEFAULT (override with OX64_PORT)
@@ -91,6 +92,7 @@ case "$cmd" in
     flash)   exec "$TOP/scripts/flash.sh" "${1:-$PORT_DEFAULT}" "${2:-all}" ;;
     sdcard)  exec "$TOP/scripts/sdcard.sh" image "$@" ;;
     sd-kernel) exec "$TOP/scripts/sdcard.sh" kernel "$@" ;;
+    sd-rootfs) exec "$TOP/scripts/sdcard.sh" rootfs "$@" ;;
     console)
         port="${1:-$PORT_DEFAULT}"
         if command -v picocom >/dev/null; then exec picocom -b 2000000 "$port"

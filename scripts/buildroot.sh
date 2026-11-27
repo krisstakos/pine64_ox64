@@ -39,9 +39,21 @@ case "${1:-build}" in
         "$BR/utils/config" --file "$OUT/.config" --set-str BR2_TAR_OPTIONS "--no-same-owner"
         brmake olddefconfig
     fi
+    # Our package additions (scripts/buildroot-ox64.config), re-applied
+    # whenever the fragment changes. Buildroot then builds only what's new.
+    frag=/work/scripts/buildroot-ox64.config
+    sum=$(md5sum "$frag" | cut -d' ' -f1)
+    if [ "$(cat "$OUT/.ox64_fragment" 2>/dev/null)" != "$sum" ]; then
+        cat "$frag" >> "$OUT/.config"
+        brmake olddefconfig
+        for opt in $(grep -oE '^BR2_[A-Z0-9_]+=y' "$frag" | cut -d= -f1); do
+            grep -q "^$opt=y" "$OUT/.config" || { echo "!! $opt from buildroot-ox64.config was dropped by kconfig"; exit 1; }
+        done
+        echo "$sum" > "$OUT/.ox64_fragment"
+    fi
     brmake -j"$(nproc)"
     mkdir -p /work/out/images
-    cp -v "$OUT"/images/{Image,*.dtb,fw_jump.bin,u-boot.bin,bl808-firmware.bin,sdcard.img,boot.scr,rootfs.ext4} \
+    cp -v "$OUT"/images/{Image,*.dtb,fw_jump.bin,u-boot.bin,bl808-firmware.bin,sdcard.img,boot.scr,rootfs.ext4,rootfs.tar} \
         /work/out/images/ 2>/dev/null || true
     echo ">> images in out/images (sdcard.img, bl808-firmware.bin, ...)"
     ;;
