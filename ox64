@@ -61,6 +61,7 @@ docker_run() {
         -e BR2_DL_DIR=/work/cache/br-dl \
         -e BR2_CCACHE_DIR=/work/cache/br-ccache \
         -e CCACHE_DIR=/work/cache/ccache \
+        ${CONSOLE_BAUD:+-e CONSOLE_BAUD="$CONSOLE_BAUD"} \
         "${OX64_DOCKER_ARGS[@]}" \
         "$IMAGE" "$@"
 }

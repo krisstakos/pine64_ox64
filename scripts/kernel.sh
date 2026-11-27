@@ -45,6 +45,9 @@ Branches (in src/linux):
   checkpatch <topic>   run checkpatch.pl on the commits of ox64/<topic> (upstream readiness)
   config | menuconfig | build | check | make <args>
                        configure/build the checked-out tree -> out/kernel/
+  console-baud <rate>  set the Linux console speed in out/kernel/*.dtb (e.g. 115200).
+                       CONSOLE_BAUD=<rate> ./ox64 kernel build does the same on each
+                       build. OpenSBI and U-Boot keep printing at 2000000.
 EOF
 }
 
@@ -209,6 +212,7 @@ case "${1:-help}" in
     cp "$KOUT/arch/riscv/boot/Image" "$DEST/"
     cp "$KOUT/arch/riscv/boot/dts/$DTB" "$DEST/" 2>/dev/null \
         || echo "!! $DTB not built (no BL808 DT in this tree?)"
+    [ -z "${CONSOLE_BAUD:-}" ] || "$0" console-baud "$CONSOLE_BAUD"
     echo ">> kernel $(kmake -s kernelrelease) from branch $(g branch --show-current) -> out/kernel"
     ls -la "$DEST"
     ;;
@@ -217,5 +221,20 @@ case "${1:-help}" in
     kmake CHECK_DTBS=y "$DTB"
     ;;
   make) shift; kmake "$@" ;;
+  console-baud)
+    # A local test tweak, kept out of the kernel sources: upstream stays at
+    # 2000000. earlycon=sbi is dropped because OpenSBI prints at the speed the
+    # firmware set (2000000); the console replays the early log once it starts.
+    rate=${2:?usage: console-baud <rate>}
+    [[ "$rate" =~ ^[0-9]+$ ]] || { echo "rate must be a number"; exit 1; }
+    for dtb in "$DEST"/*.dtb; do
+        [ -f "$dtb" ] || { echo "no DTB in out/kernel, run ./ox64 kernel build"; exit 1; }
+        args=$(fdtget "$dtb" /chosen bootargs)
+        args=$(sed -E "s/console=ttyS0,[0-9]+/console=ttyS0,$rate/; s/ ?earlycon=sbi//" <<<"$args")
+        fdtput -t s "$dtb" /chosen bootargs "$args"
+        fdtput -t s "$dtb" /chosen stdout-path "serial0:${rate}n8"
+        echo ">> $(basename "$dtb"): $args"
+    done
+    ;;
   help|*) usage ;;
 esac
