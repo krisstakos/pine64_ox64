@@ -11,6 +11,37 @@ mkdir -p "$BR2_DL_DIR" "$OUT"
 
 brmake() { make -C "$BR" O="$OUT" BR2_EXTERNAL="$EXT" "$@"; }
 
+# Packages newer than the pinned buildroot ships, built through buildroot's
+# <PKG>_OVERRIDE_SRCDIR ($OUT/local.mk) so src/buildroot stays untouched.
+# Patches come from scripts/buildroot-patches/<pkg>/.
+#
+# wpa_supplicant: 2.10 cannot offload SAE to the driver. The bflb Wi-Fi
+# firmware runs its own supplicant and takes only the passphrase, not a
+# WPA2 PMK, so SAE offload (2.11+) is the only way wpa_supplicant can
+# connect through it.
+WPAS_VER=2.11
+WPAS_SHA256=912ea06f74e30a8e36fbb68064d6cdff218d8d591db0fc5d75dee6c81ac7fc0a
+override_packages() {
+    local tgz="$BR2_DL_DIR/wpa_supplicant/wpa_supplicant-$WPAS_VER.tar.gz"
+    local src="$OUT/override/wpa_supplicant-$WPAS_VER"
+    local pdir=/work/scripts/buildroot-patches/wpa_supplicant p
+    if [ ! -f "$src/.ox64_patched" ]; then
+        mkdir -p "$(dirname "$tgz")" "$OUT/override"
+        [ -f "$tgz" ] || wget -nv -O "$tgz" "https://w1.fi/releases/$(basename "$tgz")"
+        echo "$WPAS_SHA256  $tgz" | sha256sum -c --quiet - || { rm -f "$tgz"; exit 1; }
+        rm -rf "$src"
+        tar -xzf "$tgz" -C "$OUT/override"
+        for p in "$pdir"/*.patch; do patch -d "$src" -p1 -s < "$p"; done
+        touch "$src/.ox64_patched"
+    fi
+    local mk="WPA_SUPPLICANT_OVERRIDE_SRCDIR = $src"
+    if ! grep -qxF "$mk" "$OUT/local.mk" 2>/dev/null; then
+        echo "$mk" > "$OUT/local.mk"
+        # drop the build of the version buildroot ships
+        [ ! -f "$OUT/.config" ] || brmake wpa_supplicant-dirclean
+    fi
+}
+
 case "${1:-build}" in
   build)
     defconfig="${2:-pine64_ox64_defconfig}"
@@ -51,6 +82,7 @@ case "${1:-build}" in
         done
         echo "$sum" > "$OUT/.ox64_fragment"
     fi
+    override_packages
     brmake -j"$(nproc)"
     mkdir -p /work/out/images
     cp -v "$OUT"/images/{Image,*.dtb,fw_jump.bin,u-boot.bin,bl808-firmware.bin,sdcard.img,boot.scr,rootfs.ext4,rootfs.tar} \
