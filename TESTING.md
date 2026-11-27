@@ -185,24 +185,58 @@ one build directory.
 
 ## SPI notes
 
+- **Header numbering:** the right-hand row counts from the bottom up. Pin 21
+  is the corner pin next to the USB-C connector; pin 40 (VBUS) is next to the
+  micro-USB one. Pin 37 is 3V3_EN, which switches the 3.3 V regulator: keep
+  jumpers off it. Official pinout:
+  <https://wiki.pine64.org/images/2/24/Ox64_pinout.png>.
 - **Wiring:** header pin 21 = GPIO29 = MISO, 25 = GPIO30 = MOSI,
   24 = GPIO31 = SCLK, 22 = GPIO28 = chip select (GPIO, active low).
+  - The Ethernet pin map names these pins by their RMII signals (pin 25 is
+    TX_EN). The DT muxes them to SPI instead; `devmem 0x20000938` (GPIO30)
+    should show function 18 in bits 12:8 (e.g. `0x00401203`).
 - **Loopback test** (no device needed):
-  - Wire pin 25 to pin 21.
-  - Give the controller a spidev child in a local, uncommitted DT tweak.
+  - Power off, then bridge pin 25 to pin 21.
+  - Give the controller a spidev child. Keep it out of the topic branches
+    (a local tweak or a `TEST ONLY` commit on the test branch).
     `rohm,dh2228fv` is a compatible that spidev binds to:
     ```
     &spi1 { spidev@0 { compatible = "rohm,dh2228fv"; reg = <0>; spi-max-frequency = <1000000>; }; };
     ```
-  - Then run `spidev_test -D /dev/spidev0.0 -v` (or `spidev_test -D /dev/spidev0.0 -s 1000000 -p "hello"`).
-  - RX must equal TX.
+  - The rootfs has no `spidev_test`, so use `scripts/board/spi-loopback.py`
+    (python3 is on the rootfs). With no network, send it over the console as
+    base64. From the repo root, with the console on `/dev/ttyACM1` and logged
+    in as root:
+    ```bash
+    printf 'rm -f /tmp/s.b64\r' > /dev/ttyACM1
+    base64 -w 76 scripts/board/spi-loopback.py | while read -r l; do
+        printf 'echo %s >> /tmp/s.b64\r' "$l" > /dev/ttyACM1; sleep 0.4
+    done
+    ```
+    Then on the board:
+    ```
+    base64 -d /tmp/s.b64 > /tmp/spi-loopback.py
+    md5sum /tmp/spi-loopback.py     # compare with md5sum on the host
+    python3 /tmp/spi-loopback.py
+    ```
+  - It sends a string, then random 1/64/4096-byte buffers at 1, 4, 10 and
+    20 MHz, and checks RX equals TX for each. The last line is PASS or FAIL.
+  - Without the jumper RX reads all 0x00 or 0xff, so every line mismatches.
 - **Short vs. long transfers:**
   - Transfers taking up to 20 µs on the wire are polled.
   - Longer ones use the RX interrupt (PLIC 23).
-  - Test both, e.g. `spidev_test -l 4096`, and check `/proc/interrupts`.
+  - The script prints the SPI interrupt delta per transfer: 0 for 1 byte,
+    and a few hundred for 4096 bytes.
+- **Expected result** (7.4-rc4, 2026-11-27): all transfers match. 4096 bytes
+  take about 34 ms at 1 MHz (32.8 ms on the wire) and about 2.7 ms at
+  20 MHz. The actual SCLK rate above 1 MHz hasn't been checked with a scope
+  (pin 24).
 - **Errors:** "polled transfer timed out" or a hang means the controller
   isn't clocking. Check that GLB master mode got set: bit 27 of 0x20000510
   (`devmem 0x20000510`).
+- **Data mismatches with the jumper fitted:** check the pin mux. Before the
+  pinctrl function-selector fix, the pins got function 14 instead of 18 and
+  SPI never reached them.
 
 ## I2C notes
 
@@ -222,7 +256,10 @@ one build directory.
 - **Error codes:**
   - Every access returning `-ENXIO`: check the pull-ups and wiring first.
   - Every access timing out: the IRQ (PLIC 21) is probably not arriving;
-    check `/proc/interrupts`.
+    check `/proc/interrupts`. Also check the pin mux: GPIO6/7
+    (`devmem 0x200008dc`, `0x200008e0`) must show function 19 in bits 12:8.
+    Before the pinctrl function-selector fix they got 15, and with no
+    I2C signal on the pins every address timed out after 1 s.
 
 ## PWM notes
 
