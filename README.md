@@ -14,7 +14,7 @@ Only serial-port and SD-card access run on the host. Everything goes through `./
 |---|---|
 | `ox64` | wrapper; runs scripts in the container with the repo mounted at `/work` |
 | `docker/Dockerfile` | toolchains: riscv64-linux-gnu (kernel), T-Head riscv64-unknown-elf 10.2 (M0/D0 firmware), blisp, dtschema |
-| `scripts/` | `fetch`, `kernel`, `buildroot`, `lowload`, `flash`, `sdcard`, `prebuilt`, `versions.sh` (pins), `topics.conf` |
+| `scripts/` | `fetch`, `kernel`, `buildroot`, `lowload`, `flash`, `sdcard`, `prebuilt`, `versions.sh` (pins), `topics.conf`, `board/` (scripts that run on the board) |
 | `src/` | sources (gitignored): `linux` (mainline), `buildroot` 2022.11.1, `buildroot_bouffalo`, `OBLFR`, `bl_mcu_sdk` |
 | `out/` | build results: `kernel/`, `firmware/`, `images/`, `prebuilt/` |
 | `cache/` | buildroot downloads and ccache, container `$HOME` |
