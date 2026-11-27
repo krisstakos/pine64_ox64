@@ -62,6 +62,7 @@ docker_run() {
         -e BR2_CCACHE_DIR=/work/cache/br-ccache \
         -e CCACHE_DIR=/work/cache/ccache \
         ${CONSOLE_BAUD:+-e CONSOLE_BAUD="$CONSOLE_BAUD"} \
+        -e KTREE="${KTREE:-linux}" \
         "${OX64_DOCKER_ARGS[@]}" \
         "$IMAGE" "$@"
 }

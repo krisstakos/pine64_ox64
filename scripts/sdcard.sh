@@ -38,8 +38,8 @@ case "${1:-}" in
   kernel)
     dev=${2:?device}
     check_dev "$dev"
-    K="$TOP/out/kernel"
-    [ -f "$K/Image" ] || { echo "no out/kernel/Image, run ./ox64 kernel build"; exit 1; }
+    kt=${KTREE:-linux}; K="$TOP/out/kernel${kt#linux}"   # KTREE=linux-<topic>: out/kernel-<topic>
+    [ -f "$K/Image" ] || { echo "no $K/Image, run ./ox64 kernel build"; exit 1; }
     read -r -p "Update kernel on $dev (boot + rootfs partitions)? [y/N] " ans
     [ "$ans" = y ] || exit 1
     unmount_all "$dev"
