@@ -31,7 +31,7 @@ Board (on host)
                         FLASHER=blisp to use blisp instead of Bouffalo's BLFlashCommand
   sdcard <img> <dev>    Write a full SD card image (DESTRUCTIVE, asks first)
   sd-kernel <dev>       Copy out/kernel Image + DTB (+modules) onto an existing SD card
-  sd-rootfs <dev>       Unpack out/images/rootfs.tar over the SD card's rootfs (p3)
+  sd-rootfs <dev>       Replace the SD card's rootfs (p3) with out/images/rootfs.tar, keeping /lib/modules
   console [port]        Serial console at 2000000 baud (Linux console = GPIO16/17)
 
 Default serial port: $PORT_DEFAULT (override with OX64_PORT)
