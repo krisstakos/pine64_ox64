@@ -64,7 +64,7 @@ messages. The topics own disjoint files, so they merge without conflicts.
 | `ox64/mmc-sdhci-bflb` | SD card host | ported: managed sdhci-pltfm, managed clock |
 | `ox64/pinctrl-gpio-bflb` | GPIO / pinctrl | ported: int `.set`, `pinctrl_gpio_request(gc, off)`, `PIN_CONFIG_LEVEL`; fixed: muxing to a peripheral now enables the input buffer |
 | `ox64/crypto-seceng` | HW RNG / crypto engine | ported |
-| `ox64/firmware-m0-loader` | M0 firmware loader | ported |
+| `ox64/firmware-m0-loader` | M0 firmware loader | ported; fixed: puts the M0 boot address back on reboot (see [Reboot](#reboot)) |
 | `ox64/dts-bl808` | bl808.dtsi, Ox64 + M1s DTS (on top of mailbox-ipc for its header) | ported |
 | `ox64/dma-bflb` | **new:** dmaengine driver for the PL080-derived MCU DMA0/DMA1 (slave SG + cyclic) + binding + GLB syscon + DTS (DMA0, IRQ via `m0ic` 15), on top of dts-bl808 | written here; builds clean, checkpatch clean; not yet board-tested |
 | `ox64/i2s-bflb` | **new:** ASoC DAI driver for the MCU I2S controller + binding + DTS (I2S node, disabled; audio PLL placeholder clock), on top of dma-bflb | written here; builds clean, checkpatch clean; not yet board-tested |
@@ -73,6 +73,7 @@ messages. The topics own disjoint files, so they merge without conflicts.
 | `ox64/i2c-bflb` | **new:** I2C driver for the D0 I2C2/I2C3 + binding + DTS (I2C2 on Ox64 pins 27/26), on top of dts-bl808 | written here; builds clean, checkpatch clean; not yet board-tested |
 | `ox64/pwm-bflb` | **new:** PWM driver (4 channels, shared period, waveform API with duty offset) + binding + DTS (channel 1 on GPIO26 on Ox64), on top of dts-bl808 | written here; builds clean, 0 warnings in integration, checkpatch clean, dt_binding_check clean; not yet board-tested |
 | `ox64/wifi-bflb` | **new:** cfg80211 fullmac Wi-Fi driver (`bflb_wifi`) for the M0 Wi-Fi firmware + binding + DTS, on top of dts-bl808 + firmware-m0-loader. See [Wi-Fi](#wi-fi) | written here; builds clean (W=1); not yet board-tested |
+| `ox64/reboot-bflb` | **new:** `syscon-reboot` node (GLB_SWRST_CFG2 power-on reset), on top of dma-bflb for the GLB syscon node. Needs the firmware-m0-loader fix. See [Reboot](#reboot) | written here; board-tested 2026-11-28 (`reboot` comes back, 4/4) |
 | `ox64/integration` | `origin/master` + merge of all `ox64/*` | **builds clean, 0 warnings; not yet boot-tested** |
 | `ox64-ref/openbouffalo-v6.5` | the untouched stack on v6.5 | known-good reference |
 
@@ -282,3 +283,29 @@ when hostapd asks for a channel other than the station's.
 Open question for the board: the firmware also runs its own DHCP client.
 Its lease shows up in debugfs. Check whether `udhcpc` on Linux gets the same
 address, and whether the firmware's IP stack takes any frames meant for Linux.
+
+## Reboot
+
+`reboot` used to hang at "reboot: Restarting system": nothing registered a
+restart handler. Two changes fix it; copies of both are in
+[patches/reboot/](patches/reboot/), in case the kernel branches get lost:
+
+- `ox64/firmware-m0-loader`: `bflb_reset_m0()` points the M0 reset address
+  (PDS_CPU_CORE_CFG14, 0x2000E148) at the Wi-Fi firmware in PSRAM. PDS keeps
+  that value through a software chip reset, so the M0 then restarted into
+  PSRAM before anything had set it up, and neither core came back. The
+  loader now saves the original address (the boot ROM, 0x90000000) and writes
+  it back from a reboot notifier.
+- `ox64/reboot-bflb`: a `syscon-reboot` node sets REG_CTRL_PWRON_RST (bit 0)
+  in GLB_SWRST_CFG2 (0x20000548) and clears REG_CTRL_CPU_RESET (bit 1), which
+  the loader leaves set.
+
+Routes that do not work:
+
+- The Wi-Fi firmware's own REBOOT command jumps to a reset routine at
+  0x22024000 in Bouffalo's own M0 loader. The OpenBouffalo `m0_lowload` has
+  other code there (PLL setup), so the result is different every time:
+  sometimes a hang, sometimes a half-reset where Linux boots without a
+  console and with a stale root filesystem.
+- The TIMER watchdog in reset mode was just as unreliable.
+
