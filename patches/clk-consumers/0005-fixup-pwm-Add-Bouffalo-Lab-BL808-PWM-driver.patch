@@ -1,0 +1,42 @@
+From f337a41fe1df9c19aa7a9e12345c98c00923ea6f Mon Sep 17 00:00:00 2001
+From: ox64-dev <ox64-dev@example.invalid>
+Date: Sat, 28 Nov 2026 13:00:21 +0000
+Subject: [PATCH] fixup! pwm: Add Bouffalo Lab BL808 PWM driver
+
+Enable the optional "bus" clock, the GLB gate of the PWM registers,
+instead of relying on the M0 firmware to leave it open.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/pwm/pwm-bflb.c | 8 +++++++-
+ 1 file changed, 7 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/pwm/pwm-bflb.c b/drivers/pwm/pwm-bflb.c
+index dca87b806c27..21b37651c95a 100644
+--- a/drivers/pwm/pwm-bflb.c
++++ b/drivers/pwm/pwm-bflb.c
+@@ -354,7 +354,7 @@ static int bflb_pwm_probe(struct platform_device *pdev)
+ 	struct device *dev = &pdev->dev;
+ 	struct pwm_chip *chip;
+ 	struct bflb_pwm *bp;
+-	struct clk *clk;
++	struct clk *clk, *bus;
+ 	int ret;
+ 
+ 	chip = devm_pwmchip_alloc(dev, BFLB_PWM_NUM_CHANNELS, sizeof(*bp));
+@@ -370,6 +370,12 @@ static int bflb_pwm_probe(struct platform_device *pdev)
+ 	if (IS_ERR(clk))
+ 		return dev_err_probe(dev, PTR_ERR(clk), "failed to get clock\n");
+ 
++	/* the bus gate; older DTs leave it to the M0 firmware */
++	bus = devm_clk_get_optional_enabled(dev, "bus");
++	if (IS_ERR(bus))
++		return dev_err_probe(dev, PTR_ERR(bus),
++				     "failed to get bus clock\n");
++
+ 	/* the clock is not expected to change while the PWM is in use */
+ 	ret = devm_clk_rate_exclusive_get(dev, clk);
+ 	if (ret)
+-- 
+2.43.0
+

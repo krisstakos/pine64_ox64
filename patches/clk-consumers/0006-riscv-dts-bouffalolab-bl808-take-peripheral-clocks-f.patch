@@ -1,0 +1,133 @@
+From c447318874053b1d97727bd956da93a68626c861 Mon Sep 17 00:00:00 2001
+From: ox64-dev <ox64-dev@example.invalid>
+Date: Sat, 28 Nov 2026 13:01:44 +0000
+Subject: [PATCH] riscv: dts: bouffalolab: bl808: take peripheral clocks from
+ the clock driver
+
+The D0 UART, I2C and SPI clocks come from MM_GLB, which reports the
+same rates as the fixed placeholders it replaces (40 MHz UART, 160 MHz
+I2C and SPI). Drop the placeholders.
+
+The MCU UART (uart1) was described as running from the crystal, but
+the boot code feeds the MCU UART clock from mcu_pbclk, 80 MHz on the
+Ox64, so ttyS1 ran at twice the requested baud rate. Use the GLB MCU
+UART clock, and give the GLB clocks the PDS syscon they need for it.
+
+Give the PWM its bus clock gate instead of relying on the M0 firmware.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ arch/riscv/boot/dts/bouffalolab/bl808.dtsi | 42 +++++-----------------
+ 1 file changed, 9 insertions(+), 33 deletions(-)
+
+diff --git a/arch/riscv/boot/dts/bouffalolab/bl808.dtsi b/arch/riscv/boot/dts/bouffalolab/bl808.dtsi
+index 437b3d7e3051..ec84b7116ebe 100644
+--- a/arch/riscv/boot/dts/bouffalolab/bl808.dtsi
++++ b/arch/riscv/boot/dts/bouffalolab/bl808.dtsi
+@@ -46,18 +46,6 @@ xtal: xtal-clk {
+ 		#clock-cells = <0>;
+ 	};
+ 
+-	/*
+-	 * Multimedia-domain peripheral bus clock, set up by the boot firmware
+-	 * (wifipll 160 MHz). Placeholder until there is a clock driver for the
+-	 * MM_GLB clock controller.
+-	 */
+-	mm_pbclk: mm-pbclk {
+-		compatible = "fixed-clock";
+-		clock-frequency = <160000000>;
+-		clock-output-names = "mm_pbclk";
+-		#clock-cells = <0>;
+-	};
+-
+ 	sdh: sdh-clk {
+ 		compatible = "fixed-clock";
+ 		clock-frequency = <96000000>;
+@@ -65,17 +53,6 @@ sdh: sdh-clk {
+ 		#clock-cells = <0>;
+ 	};
+ 
+-	/*
+-	 * Multimedia-domain 160 MHz peripheral mux clock, set up by the boot
+-	 * firmware. Placeholder until there is a clock driver for MM_GLB.
+-	 */
+-	mm_mux160m: mm-mux160m-clk {
+-		compatible = "fixed-clock";
+-		clock-frequency = <160000000>;
+-		clock-output-names = "mm_mux160m";
+-		#clock-cells = <0>;
+-	};
+-
+ 	soc {
+ 		compatible = "simple-bus";
+ 		ranges;
+@@ -123,7 +100,7 @@ uart0: serial@30002000 {
+ 			compatible = "bflb,bl808-uart";
+ 			reg = <0x30002000 0x1000>;
+ 			interrupts = <20 IRQ_TYPE_LEVEL_HIGH>;
+-			clocks = <&xtal>;
++			clocks = <&mm_glb BL808_MM_UART0>;
+ 			status = "disabled";
+ 		};
+ 
+@@ -131,7 +108,7 @@ i2c2: i2c@30003000 {
+ 			compatible = "bflb,bl808-i2c";
+ 			reg = <0x30003000 0x100>;
+ 			interrupts = <21 IRQ_TYPE_LEVEL_HIGH>;
+-			clocks = <&mm_pbclk>;
++			clocks = <&mm_glb BL808_MM_I2C0>;
+ 			#address-cells = <1>;
+ 			#size-cells = <0>;
+ 			status = "disabled";
+@@ -141,7 +118,7 @@ i2c3: i2c@30004000 {
+ 			compatible = "bflb,bl808-i2c";
+ 			reg = <0x30004000 0x100>;
+ 			interrupts = <22 IRQ_TYPE_LEVEL_HIGH>;
+-			clocks = <&mm_pbclk>;
++			clocks = <&mm_glb BL808_MM_I2C1>;
+ 			#address-cells = <1>;
+ 			#size-cells = <0>;
+ 			status = "disabled";
+@@ -151,18 +128,16 @@ uart1: serial@0x2000AA00 {
+ 			compatible = "bflb,bl808-uart";
+ 			reg = <0x2000AA00 0x0100>;
+ 			interrupts-extended = <&m0ic 30>;
+-			clocks = <&xtal>;
++			clocks = <&glb_clk BL808_GLB_MCU_UART>;
+ 			status = "disabled";
+ 		};
+ 
+-		/*
+-		 * MCU-domain block. Its clock gate (GLB_CGEN_CFG1 bit 20) is
+-		 * opened by the M0 firmware; no interrupt is needed.
+-		 */
++		/* MCU-domain block; no interrupt is needed */
+ 		pwm0: pwm@2000a400 {
+ 			compatible = "bflb,bl808-pwm";
+ 			reg = <0x2000a400 0x100>;
+-			clocks = <&xtal>;
++			clocks = <&xtal>, <&glb_clk BL808_GLB_GATE_PWM>;
++			clock-names = "xclk", "bus";
+ 			#pwm-cells = <3>;
+ 			status = "disabled";
+ 		};
+@@ -179,7 +154,7 @@ spi1: spi@30008000 {
+ 			compatible = "bflb,bl808-spi";
+ 			reg = <0x30008000 0x100>;
+ 			interrupts = <23 IRQ_TYPE_LEVEL_HIGH>;
+-			clocks = <&mm_mux160m>;
++			clocks = <&mm_glb BL808_MM_SPI>;
+ 			bflb,glb = <&glb>;
+ 			#address-cells = <1>;
+ 			#size-cells = <0>;
+@@ -276,6 +251,7 @@ cci: clock-controller@20008000 {
+ 	glb_clk: clock-controller {
+ 		compatible = "bflb,bl808-glb-clk";
+ 		bflb,glb = <&glb>;
++		bflb,pds = <&pds>;
+ 		clocks = <&xtal>, <&cci BL808_CCI_AUPLL>,
+ 			 <&cci BL808_CCI_AUPLL_DIV2>, <&cci BL808_CCI_AUPLL_DIV2P5>,
+ 			 <&cci BL808_CCI_AUPLL_DIV5>, <&cci BL808_CCI_AUPLL_DIV6>,
+-- 
+2.43.0
+

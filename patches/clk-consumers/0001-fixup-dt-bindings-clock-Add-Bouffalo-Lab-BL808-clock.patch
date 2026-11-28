@@ -1,0 +1,71 @@
+From ca42a7c7ff5388450adc69a3d13dae2c6c1b3fd1 Mon Sep 17 00:00:00 2001
+From: ox64-dev <ox64-dev@example.invalid>
+Date: Sat, 28 Nov 2026 12:59:26 +0000
+Subject: [PATCH] fixup! dt-bindings: clock: Add Bouffalo Lab BL808 clock
+ controllers
+
+Add the MCU UART clock ID and an optional bflb,pds phandle for the GLB
+clocks: the PLL select of the MCU system clock is in PDS.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../devicetree/bindings/clock/bflb,bl808-clock.yaml      | 9 +++++++++
+ include/dt-bindings/clock/bflb,bl808-clk.h               | 1 +
+ 2 files changed, 10 insertions(+)
+
+diff --git a/Documentation/devicetree/bindings/clock/bflb,bl808-clock.yaml b/Documentation/devicetree/bindings/clock/bflb,bl808-clock.yaml
+index 0dfbd0fa611b..61658d79b577 100644
+--- a/Documentation/devicetree/bindings/clock/bflb,bl808-clock.yaml
++++ b/Documentation/devicetree/bindings/clock/bflb,bl808-clock.yaml
+@@ -41,6 +41,12 @@ properties:
+     $ref: /schemas/types.yaml#/definitions/phandle
+     description: Phandle to the GLB system controller.
+ 
++  bflb,pds:
++    $ref: /schemas/types.yaml#/definitions/phandle
++    description:
++      Phandle to the PDS system controller, which holds the PLL select of
++      the MCU system clock. Without it the MCU bus clocks have no rate.
++
+   clocks:
+     minItems: 1
+     maxItems: 10
+@@ -69,6 +75,7 @@ allOf:
+         - reg
+       properties:
+         bflb,glb: false
++        bflb,pds: false
+         clocks:
+           items:
+             - description: Crystal oscillator
+@@ -121,6 +128,7 @@ allOf:
+         - reg
+       properties:
+         bflb,glb: false
++        bflb,pds: false
+         clocks:
+           items:
+             - description: Crystal oscillator
+@@ -153,6 +161,7 @@ examples:
+     glb_clk: clock-controller {
+         compatible = "bflb,bl808-glb-clk";
+         bflb,glb = <&glb>;
++        bflb,pds = <&pds>;
+         clocks = <&xtal>, <&cci BL808_CCI_AUPLL>,
+                  <&cci BL808_CCI_AUPLL_DIV2>, <&cci BL808_CCI_AUPLL_DIV2P5>,
+                  <&cci BL808_CCI_AUPLL_DIV5>, <&cci BL808_CCI_AUPLL_DIV6>,
+diff --git a/include/dt-bindings/clock/bflb,bl808-clk.h b/include/dt-bindings/clock/bflb,bl808-clk.h
+index 7cf18481dff1..049cec9ea170 100644
+--- a/include/dt-bindings/clock/bflb,bl808-clk.h
++++ b/include/dt-bindings/clock/bflb,bl808-clk.h
+@@ -59,6 +59,7 @@
+ #define BL808_GLB_GATE_AUPDM		36
+ #define BL808_GLB_GATE_SDH		37
+ #define BL808_GLB_GATE_EMAC		38
++#define BL808_GLB_MCU_UART		39
+ 
+ /* MM_GLB: D0 (multimedia) domain clocks */
+ #define BL808_MM_XCLK			0
+-- 
+2.43.0
+

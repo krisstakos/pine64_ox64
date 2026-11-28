@@ -1,0 +1,46 @@
+From 9340f9aaf90c56bef1517d4b1aaefcb701d6a690 Mon Sep 17 00:00:00 2001
+From: ox64-dev <ox64-dev@example.invalid>
+Date: Sat, 28 Nov 2026 13:00:20 +0000
+Subject: [PATCH] fixup! dt-bindings: pwm: Add Bouffalo Lab BL808 PWM
+ controller
+
+Add the optional bus clock gate, named with clock-names.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../devicetree/bindings/pwm/bflb,bl808-pwm.yaml       | 11 ++++++++++-
+ 1 file changed, 10 insertions(+), 1 deletion(-)
+
+diff --git a/Documentation/devicetree/bindings/pwm/bflb,bl808-pwm.yaml b/Documentation/devicetree/bindings/pwm/bflb,bl808-pwm.yaml
+index 3b41814b853e..2802e49b8a76 100644
+--- a/Documentation/devicetree/bindings/pwm/bflb,bl808-pwm.yaml
++++ b/Documentation/devicetree/bindings/pwm/bflb,bl808-pwm.yaml
+@@ -31,8 +31,16 @@ properties:
+     maxItems: 1
+ 
+   clocks:
++    minItems: 1
+     items:
+       - description: PWM counter clock (XCLK)
++      - description: Bus clock gate of the PWM registers
++
++  clock-names:
++    minItems: 1
++    items:
++      - const: xclk
++      - const: bus
+ 
+   "#pwm-cells":
+     const: 3
+@@ -49,6 +57,7 @@ examples:
+     pwm@2000a400 {
+         compatible = "bflb,bl808-pwm";
+         reg = <0x2000a400 0x100>;
+-        clocks = <&xtal>;
++        clocks = <&xtal>, <&glb_clk 31>; /* BL808_GLB_GATE_PWM */
++        clock-names = "xclk", "bus";
+         #pwm-cells = <3>;
+     };
+-- 
+2.43.0
+
