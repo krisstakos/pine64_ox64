@@ -286,3 +286,21 @@ one build directory.
 - **Other channels:** enabling a second channel with a different period
   fails with `EBUSY`. Disable all channels first to change the period.
 
+
+## GPIO and PWM loopback
+
+Same bridge as the SPI loopback: header pin 25 (GPIO30) to pin 21 (GPIO29).
+Unbind SPI first, rebind it afterwards:
+```
+echo 30008000.spi > /sys/bus/platform/drivers/bflb-spi/unbind
+python3 gpio-loopback.py    # levels, toggle rate, edge interrupts (none lost)
+python3 pwm-loopback.py     # PWM0 ch3 on GPIO30, period/duty measured on GPIO29
+echo 30008000.spi > /sys/bus/platform/drivers/bflb-spi/bind
+```
+- Results on ox64/integration (2026-11-28): both PASS. Python reaches about
+  5.4 k toggles/s (2.7 kHz square wave); edge events keep up at about
+  2.5 k/s with none lost.
+- The PWM measurement uses edge timestamps, so it only checks up to ~1 kHz,
+  and pulses shorter than ~200 us merge into one interrupt. Faster PWM needs
+  a scope or logic analyser.
+- pwm-loopback.py muxes the pin to PWM with devmem and puts it back.
