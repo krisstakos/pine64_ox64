@@ -83,6 +83,7 @@ one build directory.
 | `head -c 16 /dev/hwrng \| xxd` | `crypto-seceng` |
 | `dmesg \| grep -i -E "bflb\|m0"` | `firmware-m0-loader` |
 | `reboot`: the board comes back to the login prompt on its own (about 40 s with Wi-Fi), and anything written before the reboot is still there afterwards | `reboot-bflb` + `firmware-m0-loader` |
+| `dmesg \| grep bflb-wdt` shows "timeout 30 s (max 511 s)"; `python3 wdt-test.py feed` keeps the board up and stops cleanly; `python3 wdt-test.py starve` resets it, and after the reboot dmesg adds "last reset was the watchdog" | `wdt-bflb` + `firmware-m0-loader` |
 | Host mode: plug a USB stick in (via an OTG adapter/powered hub); `dmesg` shows "new high-speed USB device", `/dev/sda` appears | `usb-bflb` |
 | `dmesg \| grep -i dma` shows the 2000c000.dma-controller probing; `ls /sys/class/dma/` lists dma0chan0..7 | `dma-bflb` |
 | With the test overlay from the I2S notes: `aplay -l` lists the card; BCLK/FS toggle on a scope during `speaker-test` | `i2s-bflb` (+ `dma-bflb`) |

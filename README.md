@@ -75,6 +75,7 @@ messages. The topics own disjoint files, so they merge without conflicts.
 | `ox64/wifi-bflb` | **new:** cfg80211 fullmac Wi-Fi driver (`bflb_wifi`) for the M0 Wi-Fi firmware + binding + DTS, on top of dts-bl808 + firmware-m0-loader. See [Wi-Fi](#wi-fi) | written here; builds clean (W=1); not yet board-tested |
 | `ox64/reboot-bflb` | **new:** `syscon-reboot` node (GLB_SWRST_CFG2 power-on reset), on top of dma-bflb for the GLB syscon node. Needs the firmware-m0-loader fix. See [Reboot](#reboot) | written here; board-tested 2026-11-28 (`reboot` comes back, 4/4) |
 | `ox64/clk-consumers` | **new:** clk-bflb + spi/i2c/pwm/usb merged, then one DT commit: D0 UART/I2C/SPI take MM_GLB clocks (placeholders dropped), uart1 takes the new GLB MCU UART clock, PWM gets its bus gate, GLB clocks get `bflb,pds`. Driver side on clk-bflb (MCU system clock tree, MCU UART clock, as `fixup!` commits) and pwm-bflb (optional `bus` clock). See [Clock consumers](#clock-consumers) | **board-tested 2026-11-28** on integration 9ce62728dded: all tests pass |
+| `ox64/wdt-bflb` | **new:** watchdog driver for the MCU timer block (`bflb_wdt`, 1..511 s, reports a watchdog reset as `WDIOF_CARDRESET`) + binding + DTS (f32k fixed clock, timer gate as bus clock), on top of clk-bflb. Needs the firmware-m0-loader fix below. See [Watchdog](#watchdog) | **board-tested 2026-11-28**: feeds, stops on magic close, resets the chip and comes back |
 | `ox64/integration` | `origin/master` + merge of all `ox64/*` | builds clean, 0 warnings; **boot-tested 2026-11-28** (d8913c37a9a4): same drivers bind as on the test kernel plus the clock controllers; SD, Wi-Fi (STA), hwrng, I2C bus scan, PWM sysfs and `reboot` work. Only SDH and DMA0 take clocks from the clock driver so far; the other drivers still use fixed DT clocks, and the MCU bus gates report rate 0 (bus clock not modelled) |
 | `ox64-ref/openbouffalo-v6.5` | the untouched stack on v6.5 | known-good reference |
 
@@ -295,8 +296,11 @@ restart handler. Two changes fix it; copies of both are in
   (PDS_CPU_CORE_CFG14, 0x2000E148) at the Wi-Fi firmware in PSRAM. PDS keeps
   that value through a software chip reset, so the M0 then restarted into
   PSRAM before anything had set it up, and neither core came back. The
-  loader now saves the original address (the boot ROM, 0x90000000) and writes
-  it back from a reboot notifier.
+  loader first wrote the original address (the boot ROM, 0x90000000) back
+  from a reboot notifier. Since 2026-11-28 it writes it back right after
+  releasing the M0 (the M0 reads it only as it leaves reset), so a watchdog
+  reset comes back too, and the notifier is gone. Patch in
+  [patches/wdt/](patches/wdt/).
 - `ox64/reboot-bflb`: a `syscon-reboot` node sets REG_CTRL_PWRON_RST (bit 0)
   in GLB_SWRST_CFG2 (0x20000548) and clears REG_CTRL_CPU_RESET (bit 1), which
   the loader leaves set.
@@ -308,7 +312,28 @@ Routes that do not work:
   other code there (PLL setup), so the result is different every time:
   sometimes a hang, sometimes a half-reset where Linux boots without a
   console and with a stale root filesystem.
-- The TIMER watchdog in reset mode was just as unreliable.
+- The TIMER watchdog in reset mode looked unreliable for the same reason: it
+  resets the chip without running the notifier. With the loader fix it works
+  (see [Watchdog](#watchdog)).
+
+## Watchdog
+
+`ox64/wdt-bflb` drives the 16-bit watchdog in the MCU timer block at
+0x2000A500 (patches in [patches/wdt/](patches/wdt/), plus the
+firmware-m0-loader fix as `0009`). Facts checked on the board:
+
+- Register layout is the bouffalo_sdk `timer_reg.h` one (TCCR ID byte 0xA5).
+  Every watchdog register write needs the keys 0xBABA (WFAR, +0x9C) and
+  0xEB10 (WSAR, +0xA0) first.
+- Clock: TCCR CS_WDT = 1 selects the 32 kHz clock (measured 32.7 k ticks/s);
+  TCDR WCDR = 255 divides it by 256, so 128 ticks/s and 511 s at most.
+- WMER = 3 (enable + reset mode) resets the whole chip; WSR bit 0 survives the
+  reset and the driver reports it as bootstatus 32 (`WDIOF_CARDRESET`).
+- Test: `scripts/board/wdt-test.py feed` / `starve` (see TESTING.md).
+- Timers: not done on purpose. The C906 has the CLINT timer, which Linux
+  already uses as clocksource and clockevent (`riscv-timer`), so the two
+  MCU general timers have no job. Their IRQs go through the M0 interrupt
+  controller, and the numbers are not known yet.
 
 ## Clock consumers
 

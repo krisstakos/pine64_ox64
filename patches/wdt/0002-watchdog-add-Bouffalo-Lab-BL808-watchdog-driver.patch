@@ -1,0 +1,270 @@
+From 1d19e288e1b9cb149fa5432941acdb7b21c987de Mon Sep 17 00:00:00 2001
+From: ox64-dev <ox64-dev@example.invalid>
+Date: Sat, 28 Nov 2026 13:26:45 +0000
+Subject: [PATCH 2/3] watchdog: add Bouffalo Lab BL808 watchdog driver
+
+Support the watchdog in the BL808 MCU timer block. It counts the
+32.768 kHz clock divided by 256, so the 16-bit match register allows
+timeouts of up to 511 s. Every write needs the two access keys first.
+The status flag that survives a watchdog reset is reported as
+WDIOF_CARDRESET and cleared.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/watchdog/Kconfig    |  11 ++
+ drivers/watchdog/Makefile   |   1 +
+ drivers/watchdog/bflb_wdt.c | 208 ++++++++++++++++++++++++++++++++++++
+ 3 files changed, 220 insertions(+)
+ create mode 100644 drivers/watchdog/bflb_wdt.c
+
+diff --git a/drivers/watchdog/Kconfig b/drivers/watchdog/Kconfig
+index f7d0a0c2c0ef..3c7821b6f51e 100644
+--- a/drivers/watchdog/Kconfig
++++ b/drivers/watchdog/Kconfig
+@@ -710,6 +710,17 @@ config RN5T618_WATCHDOG
+ 	  This driver can also be built as a module.  If so, the module
+ 	  will be called rn5t618_wdt.
+ 
++config BFLB_WATCHDOG
++	tristate "Bouffalo Lab BL808 watchdog support"
++	depends on ARCH_BOUFFALOLAB || COMPILE_TEST
++	depends on HAS_IOMEM
++	select WATCHDOG_CORE
++	help
++	  Say Y here to include support for the watchdog in the MCU timer
++	  block of the Bouffalo Lab BL808. On timeout it resets the chip.
++	  To compile this driver as a module, choose M here: the
++	  module will be called bflb_wdt.
++
+ config SUNXI_WATCHDOG
+ 	tristate "Allwinner SoCs watchdog support"
+ 	depends on ARCH_SUNXI || COMPILE_TEST
+diff --git a/drivers/watchdog/Makefile b/drivers/watchdog/Makefile
+index 9ac406677aba..fd7127ee450d 100644
+--- a/drivers/watchdog/Makefile
++++ b/drivers/watchdog/Makefile
+@@ -61,6 +61,7 @@ obj-$(CONFIG_PNX4008_WATCHDOG) += pnx4008_wdt.o
+ obj-$(CONFIG_DAVINCI_WATCHDOG) += davinci_wdt.o
+ obj-$(CONFIG_K3_RTI_WATCHDOG) += rti_wdt.o
+ obj-$(CONFIG_ORION_WATCHDOG) += orion_wdt.o
++obj-$(CONFIG_BFLB_WATCHDOG) += bflb_wdt.o
+ obj-$(CONFIG_SUNXI_WATCHDOG) += sunxi_wdt.o
+ obj-$(CONFIG_RN5T618_WATCHDOG) += rn5t618_wdt.o
+ obj-$(CONFIG_NPCM7XX_WATCHDOG) += npcm_wdt.o
+diff --git a/drivers/watchdog/bflb_wdt.c b/drivers/watchdog/bflb_wdt.c
+new file mode 100644
+index 000000000000..0ca383277712
+--- /dev/null
++++ b/drivers/watchdog/bflb_wdt.c
+@@ -0,0 +1,208 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Watchdog driver for the Bouffalo Lab BL808 MCU timer block.
++ *
++ * The block holds two general timers and a 16-bit watchdog. Linux uses
++ * only the watchdog: the C906 has its own timer. Every write to a
++ * watchdog register must be preceded by writing the two access keys.
++ * The watchdog counts a 32 kHz clock divided by 256 (128 Hz), so
++ * timeouts of up to 511 seconds are possible. On timeout it resets the
++ * whole chip and sets a status flag that survives the reset.
++ */
++
++#include <linux/bitfield.h>
++#include <linux/clk.h>
++#include <linux/io.h>
++#include <linux/mod_devicetable.h>
++#include <linux/module.h>
++#include <linux/platform_device.h>
++#include <linux/watchdog.h>
++
++#define BFLB_WDT_TCCR		0x00
++#define  BFLB_WDT_CS_WDT	GENMASK(11, 8)
++#define  BFLB_WDT_CS_F32K	1
++#define BFLB_WDT_WMER		0x64
++#define  BFLB_WDT_WE		BIT(0)
++#define  BFLB_WDT_WRIE		BIT(1)	/* reset, not interrupt, on timeout */
++#define BFLB_WDT_WMR		0x68
++#define BFLB_WDT_WVR		0x6c
++#define BFLB_WDT_WSR		0x70
++#define  BFLB_WDT_WTS		BIT(0)	/* the last reset was the watchdog */
++#define BFLB_WDT_WCR		0x98
++#define  BFLB_WDT_WCR_RESET	BIT(0)
++#define BFLB_WDT_WFAR		0x9c
++#define  BFLB_WDT_KEY1		0xbaba
++#define BFLB_WDT_WSAR		0xa0
++#define  BFLB_WDT_KEY2		0xeb10
++#define BFLB_WDT_TCDR		0xbc
++#define  BFLB_WDT_WCDR		GENMASK(31, 24)
++
++#define BFLB_WDT_DIV		256
++#define BFLB_WDT_MAX_TICKS	0xffff
++
++struct bflb_wdt {
++	struct watchdog_device wdd;
++	void __iomem *base;
++	unsigned long rate;	/* counter ticks per second */
++};
++
++static void bflb_wdt_unlock(struct bflb_wdt *wdt)
++{
++	writew(BFLB_WDT_KEY1, wdt->base + BFLB_WDT_WFAR);
++	writew(BFLB_WDT_KEY2, wdt->base + BFLB_WDT_WSAR);
++}
++
++static void bflb_wdt_write(struct bflb_wdt *wdt, u32 reg, u32 val)
++{
++	bflb_wdt_unlock(wdt);
++	writel(val, wdt->base + reg);
++}
++
++/* TCCR and TCDR also hold the general timers' fields: change ours only */
++static void bflb_wdt_update(struct bflb_wdt *wdt, u32 reg, u32 mask, u32 val)
++{
++	u32 tmp = readl(wdt->base + reg);
++
++	bflb_wdt_write(wdt, reg, (tmp & ~mask) | (val & mask));
++}
++
++static int bflb_wdt_ping(struct watchdog_device *wdd)
++{
++	struct bflb_wdt *wdt = watchdog_get_drvdata(wdd);
++
++	bflb_wdt_write(wdt, BFLB_WDT_WCR, BFLB_WDT_WCR_RESET);
++	return 0;
++}
++
++static int bflb_wdt_set_timeout(struct watchdog_device *wdd,
++				unsigned int timeout)
++{
++	struct bflb_wdt *wdt = watchdog_get_drvdata(wdd);
++
++	wdd->timeout = timeout;
++	bflb_wdt_write(wdt, BFLB_WDT_WMR,
++		       min_t(unsigned long, timeout * wdt->rate,
++			     BFLB_WDT_MAX_TICKS));
++	return bflb_wdt_ping(wdd);
++}
++
++static int bflb_wdt_start(struct watchdog_device *wdd)
++{
++	struct bflb_wdt *wdt = watchdog_get_drvdata(wdd);
++
++	bflb_wdt_set_timeout(wdd, wdd->timeout);
++	bflb_wdt_write(wdt, BFLB_WDT_WMER, BFLB_WDT_WE | BFLB_WDT_WRIE);
++	return 0;
++}
++
++static int bflb_wdt_stop(struct watchdog_device *wdd)
++{
++	struct bflb_wdt *wdt = watchdog_get_drvdata(wdd);
++
++	bflb_wdt_write(wdt, BFLB_WDT_WMER, 0);
++	return 0;
++}
++
++static unsigned int bflb_wdt_get_timeleft(struct watchdog_device *wdd)
++{
++	struct bflb_wdt *wdt = watchdog_get_drvdata(wdd);
++	u32 match = readl(wdt->base + BFLB_WDT_WMR) & BFLB_WDT_MAX_TICKS;
++	u32 count = readl(wdt->base + BFLB_WDT_WVR) & BFLB_WDT_MAX_TICKS;
++
++	return count < match ? (match - count) / wdt->rate : 0;
++}
++
++static const struct watchdog_info bflb_wdt_info = {
++	.options = WDIOF_SETTIMEOUT | WDIOF_KEEPALIVEPING | WDIOF_MAGICCLOSE |
++		   WDIOF_CARDRESET,
++	.identity = "BL808 watchdog",
++};
++
++static const struct watchdog_ops bflb_wdt_ops = {
++	.owner = THIS_MODULE,
++	.start = bflb_wdt_start,
++	.stop = bflb_wdt_stop,
++	.ping = bflb_wdt_ping,
++	.set_timeout = bflb_wdt_set_timeout,
++	.get_timeleft = bflb_wdt_get_timeleft,
++};
++
++static int bflb_wdt_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct bflb_wdt *wdt;
++	struct clk *clk;
++	int ret;
++
++	wdt = devm_kzalloc(dev, sizeof(*wdt), GFP_KERNEL);
++	if (!wdt)
++		return -ENOMEM;
++
++	wdt->base = devm_platform_ioremap_resource(pdev, 0);
++	if (IS_ERR(wdt->base))
++		return PTR_ERR(wdt->base);
++
++	clk = devm_clk_get_optional_enabled(dev, "bus");
++	if (IS_ERR(clk))
++		return dev_err_probe(dev, PTR_ERR(clk), "failed to get bus clock\n");
++
++	clk = devm_clk_get_enabled(dev, "f32k");
++	if (IS_ERR(clk))
++		return dev_err_probe(dev, PTR_ERR(clk), "failed to get 32 kHz clock\n");
++
++	wdt->rate = clk_get_rate(clk) / BFLB_WDT_DIV;
++	if (!wdt->rate)
++		return dev_err_probe(dev, -EINVAL, "32 kHz clock has no rate\n");
++
++	wdt->wdd.info = &bflb_wdt_info;
++	wdt->wdd.ops = &bflb_wdt_ops;
++	wdt->wdd.parent = dev;
++	wdt->wdd.min_timeout = 1;
++	wdt->wdd.max_timeout = BFLB_WDT_MAX_TICKS / wdt->rate;
++	wdt->wdd.timeout = min(30U, wdt->wdd.max_timeout);
++	watchdog_set_drvdata(&wdt->wdd, wdt);
++	watchdog_init_timeout(&wdt->wdd, 0, dev);
++	watchdog_stop_on_unregister(&wdt->wdd);
++
++	if (readl(wdt->base + BFLB_WDT_WSR) & BFLB_WDT_WTS) {
++		wdt->wdd.bootstatus = WDIOF_CARDRESET;
++		bflb_wdt_write(wdt, BFLB_WDT_WSR, 0);
++	}
++
++	if (readl(wdt->base + BFLB_WDT_WMER) & BFLB_WDT_WE) {
++		/* left running by the boot code: keep it fed */
++		set_bit(WDOG_HW_RUNNING, &wdt->wdd.status);
++	} else {
++		bflb_wdt_update(wdt, BFLB_WDT_TCCR, BFLB_WDT_CS_WDT,
++				FIELD_PREP(BFLB_WDT_CS_WDT, BFLB_WDT_CS_F32K));
++		bflb_wdt_update(wdt, BFLB_WDT_TCDR, BFLB_WDT_WCDR,
++				FIELD_PREP(BFLB_WDT_WCDR, BFLB_WDT_DIV - 1));
++	}
++
++	ret = devm_watchdog_register_device(dev, &wdt->wdd);
++	if (ret)
++		return ret;
++
++	dev_info(dev, "timeout %u s (max %u s)%s\n", wdt->wdd.timeout,
++		 wdt->wdd.max_timeout,
++		 wdt->wdd.bootstatus ? ", last reset was the watchdog" : "");
++	return 0;
++}
++
++static const struct of_device_id bflb_wdt_of_match[] = {
++	{ .compatible = "bflb,bl808-wdt" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, bflb_wdt_of_match);
++
++static struct platform_driver bflb_wdt_driver = {
++	.probe = bflb_wdt_probe,
++	.driver = {
++		.name = "bflb-wdt",
++		.of_match_table = bflb_wdt_of_match,
++	},
++};
++module_platform_driver(bflb_wdt_driver);
++
++MODULE_DESCRIPTION("Bouffalo Lab BL808 watchdog driver");
++MODULE_LICENSE("GPL");
+-- 
+2.43.0
+
