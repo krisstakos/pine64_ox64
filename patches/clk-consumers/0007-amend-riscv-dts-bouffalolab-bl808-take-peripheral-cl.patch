@@ -1,0 +1,24 @@
+From a7b42eb99b8f4c8a8124b8050c6e23c0ec9c2740 Mon Sep 17 00:00:00 2001
+From: ox64-dev <ox64-dev@example.invalid>
+Date: Sat, 28 Nov 2026 13:09:06 +0000
+Subject: [PATCH] amend! riscv: dts: bouffalolab: bl808: take peripheral clocks
+ from the clock driver
+
+riscv: dts: bouffalolab: bl808: take peripheral clocks from the clock driver
+
+The D0 UART, I2C and SPI clocks come from MM_GLB, which reports the
+same rates as the fixed placeholders it replaces (40 MHz UART, 160 MHz
+I2C and SPI). Drop the placeholders.
+
+The MCU UART (uart1) takes the GLB MCU UART clock, which needs the PDS
+syscon for the MCU PLL select. The boot code leaves that clock on the
+crystal, so the rate is unchanged at probe. Note that the M0 Wi-Fi
+firmware moves it to mcu_pbclk (80 MHz) when it starts, after which
+ttyS1 runs at twice its programmed baud rate.
+
+Give the PWM its bus clock gate instead of relying on the M0 firmware.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+-- 
+2.43.0
+

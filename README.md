@@ -74,6 +74,7 @@ messages. The topics own disjoint files, so they merge without conflicts.
 | `ox64/pwm-bflb` | **new:** PWM driver (4 channels, shared period, waveform API with duty offset) + binding + DTS (channel 1 on GPIO26 on Ox64), on top of dts-bl808 | written here; builds clean, 0 warnings in integration, checkpatch clean, dt_binding_check clean; not yet board-tested |
 | `ox64/wifi-bflb` | **new:** cfg80211 fullmac Wi-Fi driver (`bflb_wifi`) for the M0 Wi-Fi firmware + binding + DTS, on top of dts-bl808 + firmware-m0-loader. See [Wi-Fi](#wi-fi) | written here; builds clean (W=1); not yet board-tested |
 | `ox64/reboot-bflb` | **new:** `syscon-reboot` node (GLB_SWRST_CFG2 power-on reset), on top of dma-bflb for the GLB syscon node. Needs the firmware-m0-loader fix. See [Reboot](#reboot) | written here; board-tested 2026-11-28 (`reboot` comes back, 4/4) |
+| `ox64/clk-consumers` | **new:** clk-bflb + spi/i2c/pwm/usb merged, then one DT commit: D0 UART/I2C/SPI take MM_GLB clocks (placeholders dropped), uart1 takes the new GLB MCU UART clock, PWM gets its bus gate, GLB clocks get `bflb,pds`. Driver side on clk-bflb (MCU system clock tree, MCU UART clock, as `fixup!` commits) and pwm-bflb (optional `bus` clock). See [Clock consumers](#clock-consumers) | **board-tested 2026-11-28** on integration 9ce62728dded: all tests pass |
 | `ox64/integration` | `origin/master` + merge of all `ox64/*` | builds clean, 0 warnings; **boot-tested 2026-11-28** (d8913c37a9a4): same drivers bind as on the test kernel plus the clock controllers; SD, Wi-Fi (STA), hwrng, I2C bus scan, PWM sysfs and `reboot` work. Only SDH and DMA0 take clocks from the clock driver so far; the other drivers still use fixed DT clocks, and the MCU bus gates report rate 0 (bus clock not modelled) |
 | `ox64-ref/openbouffalo-v6.5` | the untouched stack on v6.5 | known-good reference |
 
@@ -131,9 +132,9 @@ onto `origin/master` (one at a time), then `./ox64 kernel integrate`.
 Step-by-step board testing guide: [TESTING.md](TESTING.md)
 
 
-- `ox64/integration` boots on the board (2026-11-28). Next: move the UART, SPI,
-  I2C and PWM drivers and their DT nodes onto the clock driver, and model the MCU
-  bus clock so the GLB gates get a rate.
+- Clock consumers done (2026-11-28, see [Clock consumers](#clock-consumers)).
+  Open: the M0 Wi-Fi firmware moves the shared MCU UART clock behind Linux's
+  back, so ttyS1 runs at twice its baud rate once the firmware is up.
 - Upstreaming to-do from `kernel check`: no binding schemas for `bflb,bl808-sdhci`,
   `bflb,pinctrl`, `bflb-ipc`, `bflb,bl808-mcu-irq`, `bflb,seceng`; the `bflb`
   vendor prefix is not registered; unit addresses like `@0x200008C4` are not valid DT style;
@@ -308,4 +309,37 @@ Routes that do not work:
   sometimes a hang, sometimes a half-reset where Linux boots without a
   console and with a stale root filesystem.
 - The TIMER watchdog in reset mode was just as unreliable.
+
+## Clock consumers
+
+Since 2026-11-28 every enabled peripheral takes its clock from the clock driver
+(`ox64/clk-consumers`, patches in `patches/clk-consumers/`):
+
+| Node | Clock | Rate |
+|---|---|---|
+| uart0 (D0 console, ttyS0) | `mm_glb BL808_MM_UART0` | 40 MHz |
+| i2c2 / i2c3 | `mm_glb BL808_MM_I2C0/1` | 160 MHz |
+| spi1 | `mm_glb BL808_MM_SPI` | 160 MHz |
+| uart1 (MCU UART2, ttyS1) | `glb_clk BL808_GLB_MCU_UART` | 40 MHz at probe |
+| pwm0 | `xtal` (counter) + `glb_clk BL808_GLB_GATE_PWM` (bus) | 40 MHz |
+| sdhci0, dma0 | unchanged (`sdh` placeholder, `gate_dma0`) | |
+
+- **MCU system clock** (new in the clock driver, read-only because the M0 runs
+  on it), as `Clock_System_Clock_Get()` in the Sipeed M1s SDK
+  (`bl808_clock.c`): PLL select `PDS_CPU_CORE_CFG1[5:4]` (0 160, 1 192, 2 240,
+  3 320 MHz from the Wi-Fi PLL), root `GLB_SYS_CFG0` bit 7 (copy of the HBN
+  root select), hclk div `[15:8]`, peripheral bus div `[23:16]`. On the Ox64:
+  `mcu_hclk` 320 MHz, `mcu_pbclk` 80 MHz. The MCU bus gates hang off
+  `mcu_pbclk` now instead of reporting 0 Hz.
+- **MCU UART clock** `GLB_UART_CFG0` (0x150): bit 4 enable, `[2:0]` divider,
+  bit 7 picks `mcu_pbclk` / 160 MHz mux, bit 22 picks XCLK over that. Shared
+  by the three MCU UARTs, and UART0 is the M0 console, so it is critical and
+  read-only.
+- **Known issue:** the boot code leaves the MCU UART clock on XCLK
+  (`0x00400010`), and the M0 Wi-Fi firmware switches it to `mcu_pbclk`
+  (`0x00000010`) when it starts at about 17 s. The clock framework does not see
+  that, so ttyS1 then runs at twice its baud rate (measured: 1200 baud set,
+  426 us bits). ttyS1 has no pins on the Ox64, so nothing uses it today.
+- Tests on the converted kernel: SPI, GPIO and PWM loopback (TESTING.md), I2C
+  scan, hwrng, SD read, Wi-Fi ping, reboot: all pass.
 

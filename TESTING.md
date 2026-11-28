@@ -304,3 +304,6 @@ echo 30008000.spi > /sys/bus/platform/drivers/bflb-spi/bind
   and pulses shorter than ~200 us merge into one interrupt. Faster PWM needs
   a scope or logic analyser.
 - pwm-loopback.py muxes the pin to PWM with devmem and puts it back.
+- Clocks: `grep -E "mm_|mcu_|gate_pwm" /sys/kernel/debug/clk/clk_summary`
+  (mount debugfs first). Each enabled peripheral should show as the consumer
+  of its clock; `mcu_pbclk` should be 80 MHz on the Ox64.

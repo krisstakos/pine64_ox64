@@ -1,0 +1,208 @@
+From 9c11ad33fdc6c5a705c5f2a51d344aea8fe70245 Mon Sep 17 00:00:00 2001
+From: ox64-dev <ox64-dev@example.invalid>
+Date: Sat, 28 Nov 2026 12:59:27 +0000
+Subject: [PATCH] fixup! clk: bouffalolab: Add BL808 clock driver
+
+Model the MCU system clock, read-only since the M0 runs on it: the PLL
+select in PDS_CPU_CORE_CFG1, the root select mirrored in GLB_SYS_CFG0
+and the hclk and peripheral bus dividers, as Clock_System_Clock_Get()
+of the vendor SDK. Parent the MCU peripheral bus gates on mcu_pbclk, so
+they no longer report 0 Hz.
+
+Add the MCU UART clock (GLB_UART_CFG0). The boot code feeds it from
+mcu_pbclk (80 MHz on the Ox64), not from the crystal. It is shared with
+the M0 console UART, so it is critical and its divider read-only.
+
+Without a bflb,pds phandle the MCU clocks stay orphans, as before.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/clk/bouffalolab/clk-bl808.c | 102 ++++++++++++++++++++++++----
+ 1 file changed, 88 insertions(+), 14 deletions(-)
+
+diff --git a/drivers/clk/bouffalolab/clk-bl808.c b/drivers/clk/bouffalolab/clk-bl808.c
+index 814974bd4c21..4bff473a6190 100644
+--- a/drivers/clk/bouffalolab/clk-bl808.c
++++ b/drivers/clk/bouffalolab/clk-bl808.c
+@@ -40,6 +40,8 @@
+ #define CCI_AUPLL_POSTDIV_WIDTH	7
+ #define CCI_CPUPLL_CFG0		0x7d0
+ 
++#define GLB_SYS_CFG0		0x090
++#define GLB_UART_CFG0		0x150
+ #define GLB_CGEN_CFG0		0x580
+ #define GLB_CGEN_CFG1		0x584
+ #define GLB_CGEN_CFG2		0x588
+@@ -49,6 +51,7 @@
+ #define GLB_AUDIO_CFG0		0x340
+ #define GLB_SDH_CFG0		0x430
+ #define GLB_WIFIPLL_CFG0	0x810
++#define PDS_CPU_CORE_CFG1	0x114
+ 
+ #define MM_CLK_CTRL_CPU		0x00
+ #define MM_CLK_CPU		0x04
+@@ -56,10 +59,15 @@
+ #define MM_CLK_CTRL_PERI3	0x18
+ 
+ /* internal clocks, after the exported IDs */
+-#define GLB_M_SEC		(BL808_GLB_GATE_EMAC + 1)
+-#define GLB_M_DMA		(BL808_GLB_GATE_EMAC + 2)
+-#define GLB_NR_EXPORTED		(BL808_GLB_GATE_EMAC + 1)
+-#define GLB_NR_CLKS		(BL808_GLB_GATE_EMAC + 3)
++#define GLB_M_SEC		(BL808_GLB_MCU_UART + 1)
++#define GLB_M_DMA		(BL808_GLB_MCU_UART + 2)
++#define GLB_MCU_PLL		(BL808_GLB_MCU_UART + 3)
++#define GLB_MCU_ROOT		(BL808_GLB_MCU_UART + 4)
++#define GLB_MCU_HCLK		(BL808_GLB_MCU_UART + 5)
++#define GLB_MCU_PBCLK		(BL808_GLB_MCU_UART + 6)
++#define GLB_MCU_UART_SEL	(BL808_GLB_MCU_UART + 7)
++#define GLB_NR_EXPORTED		(BL808_GLB_MCU_UART + 1)
++#define GLB_NR_CLKS		(BL808_GLB_MCU_UART + 8)
+ 
+ #define MM_RC32M		(BL808_MM_SPI + 1)
+ #define MM_CPU_SEL		(BL808_MM_SPI + 2)
+@@ -80,6 +88,7 @@
+ struct bl808_ctrl {
+ 	struct device *dev;
+ 	struct regmap *map;
++	struct regmap *pds;	/* GLB only: the PDS syscon, may be NULL */
+ 	const char * const *inputs;
+ 	struct clk_hw_onecell_data *data;
+ 	struct clk_hw **hws;
+@@ -408,6 +417,7 @@ struct bl808_clk_desc {
+ 	u8 mux_shift;
+ 	u8 mux_width;
+ 	const u8 *mux_table;
++	bool mux_pds;		/* the mux register is in PDS, not GLB */
+ 
+ 	u32 div_reg;
+ 	u8 div_shift;
+@@ -569,6 +579,44 @@ static const struct bl808_clk_desc bl808_glb_clks[] = {
+ 		     EXT(GLB_IN_AUPLL_OUT),
+ 		     GLB_AUDIO_CFG0, 0, 6, 7, CLK_SET_RATE_PARENT),
+ 
++	/*
++	 * The MCU (M0) system clock, as Clock_System_Clock_Get() of the vendor
++	 * SDK. The M0 firmware runs on it, so it is read-only here. The PLL
++	 * select is in PDS_CPU_CORE_CFG1. Its 320 MHz input can also come from
++	 * the CPU PLL (300 MHz, GLB_DIG_CLK_CFG1); the boot code never selects
++	 * that and it is not modelled. GLB_SYS_CFG0[7:6] mirrors the HBN root
++	 * select: bit 7 picks the PLL over XCLK, which the boot code sets to
++	 * the crystal.
++	 */
++	{ .type = BL808_COMPOSITE, .id = GLB_MCU_PLL, .name = "mcu_pll",
++	  .parents = { BL808_GLB_WIFIPLL_DIV6, BL808_GLB_WIFIPLL_DIV5,
++		       BL808_GLB_WIFIPLL_DIV4, BL808_GLB_WIFIPLL_DIV3 },
++	  .num_parents = 4, .mux_reg = PDS_CPU_CORE_CFG1, .mux_shift = 4,
++	  .mux_width = 2, .mux_pds = true, .div_en_bit = -1 },
++	MUX(GLB_MCU_ROOT, "mcu_root", GLB_SYS_CFG0, 7, 1, NULL,
++	    EXT(GLB_IN_XTAL), GLB_MCU_PLL),
++	{ .type = BL808_COMPOSITE, .id = GLB_MCU_HCLK, .name = "mcu_hclk",
++	  .parents = { GLB_MCU_ROOT }, .num_parents = 1,
++	  .div_reg = GLB_SYS_CFG0, .div_shift = 8, .div_width = 8,
++	  .div_en_bit = -1, .div_ro = true },
++	{ .type = BL808_COMPOSITE, .id = GLB_MCU_PBCLK, .name = "mcu_pbclk",
++	  .parents = { GLB_MCU_HCLK }, .num_parents = 1,
++	  .div_reg = GLB_SYS_CFG0, .div_shift = 16, .div_width = 8,
++	  .div_en_bit = -1, .div_ro = true },
++
++	/*
++	 * MCU UART clock, shared by the three MCU UARTs. UART0 is the M0
++	 * console, so the clock stays on and its divider is not changed.
++	 */
++	MUX(GLB_MCU_UART_SEL, "mcu_uart_sel", GLB_UART_CFG0, 7, 1, NULL,
++	    GLB_MCU_PBCLK, BL808_GLB_TOP_MUXPLL_160M),
++	{ .type = BL808_COMPOSITE, .id = BL808_GLB_MCU_UART, .name = "mcu_uart",
++	  .parents = { GLB_MCU_UART_SEL, EXT(GLB_IN_XTAL) }, .num_parents = 2,
++	  .flags = CLK_IS_CRITICAL, .mux_reg = GLB_UART_CFG0, .mux_shift = 22,
++	  .mux_width = 1, .div_reg = GLB_UART_CFG0, .div_shift = 0,
++	  .div_width = 3, .div_en_bit = -1, .div_ro = true,
++	  .gate_reg = GLB_UART_CFG0, .gate_mask = BIT(4) },
++
+ 	/* bus clock gates, as GLB_PER_Clock_UnGate() of the vendor SDK */
+ 	GATE(GLB_M_SEC, "m_sec", GLB_CGEN_CFG0, BIT(2)),
+ 	GATE(GLB_M_DMA, "m_dma", GLB_CGEN_CFG0, BIT(3)),
+@@ -578,15 +626,24 @@ static const struct bl808_clk_desc bl808_glb_clks[] = {
+ 	       BIT(24)),
+ 	GATE_P(BL808_GLB_GATE_SEC_ENG, "gate_sec_eng", GLB_M_SEC, GLB_CGEN_CFG1,
+ 	       BIT(3) | BIT(4)),
+-	GATE(BL808_GLB_GATE_UART0, "gate_uart0", GLB_CGEN_CFG1, BIT(16)),
+-	GATE(BL808_GLB_GATE_UART1, "gate_uart1", GLB_CGEN_CFG1, BIT(17)),
+-	GATE(BL808_GLB_GATE_UART2, "gate_uart2", GLB_CGEN_CFG1, BIT(26)),
+-	GATE(BL808_GLB_GATE_SPI, "gate_spi", GLB_CGEN_CFG1, BIT(18)),
+-	GATE(BL808_GLB_GATE_I2C0, "gate_i2c0", GLB_CGEN_CFG1, BIT(19)),
+-	GATE(BL808_GLB_GATE_I2C1, "gate_i2c1", GLB_CGEN_CFG1, BIT(25)),
+-	GATE(BL808_GLB_GATE_PWM, "gate_pwm", GLB_CGEN_CFG1, BIT(20)),
+-	GATE(BL808_GLB_GATE_TIMER, "gate_timer", GLB_CGEN_CFG1, BIT(21)),
+-	GATE(BL808_GLB_GATE_I2S, "gate_i2s", GLB_CGEN_CFG1, BIT(27)),
++	GATE_P(BL808_GLB_GATE_UART0, "gate_uart0", GLB_MCU_PBCLK, GLB_CGEN_CFG1,
++	       BIT(16)),
++	GATE_P(BL808_GLB_GATE_UART1, "gate_uart1", GLB_MCU_PBCLK, GLB_CGEN_CFG1,
++	       BIT(17)),
++	GATE_P(BL808_GLB_GATE_UART2, "gate_uart2", GLB_MCU_PBCLK, GLB_CGEN_CFG1,
++	       BIT(26)),
++	GATE_P(BL808_GLB_GATE_SPI, "gate_spi", GLB_MCU_PBCLK, GLB_CGEN_CFG1,
++	       BIT(18)),
++	GATE_P(BL808_GLB_GATE_I2C0, "gate_i2c0", GLB_MCU_PBCLK, GLB_CGEN_CFG1,
++	       BIT(19)),
++	GATE_P(BL808_GLB_GATE_I2C1, "gate_i2c1", GLB_MCU_PBCLK, GLB_CGEN_CFG1,
++	       BIT(25)),
++	GATE_P(BL808_GLB_GATE_PWM, "gate_pwm", GLB_MCU_PBCLK, GLB_CGEN_CFG1,
++	       BIT(20)),
++	GATE_P(BL808_GLB_GATE_TIMER, "gate_timer", GLB_MCU_PBCLK, GLB_CGEN_CFG1,
++	       BIT(21)),
++	GATE_P(BL808_GLB_GATE_I2S, "gate_i2s", GLB_MCU_PBCLK, GLB_CGEN_CFG1,
++	       BIT(27)),
+ 	GATE(BL808_GLB_GATE_USB, "gate_usb", GLB_CGEN_CFG1, BIT(13)),
+ 	GATE(BL808_GLB_GATE_AUDIO, "gate_audio", GLB_CGEN_CFG2, BIT(21)),
+ 	GATE(BL808_GLB_GATE_AUPDM, "gate_aupdm", GLB_CGEN_CFG1, BIT(28)),
+@@ -685,6 +742,10 @@ static int bl808_parent_data(struct bl808_ctrl *ctrl,
+ 			pdata[i].index = -1;
+ 		} else if (ctrl->hws[p]) {
+ 			pdata[i].hw = ctrl->hws[p];
++		} else if (p == GLB_MCU_PLL && !ctrl->pds) {
++			/* no PDS: the MCU bus clocks stay orphans (0 Hz) */
++			pdata[i].name = "mcu_pll";
++			pdata[i].index = -1;
+ 		} else {
+ 			return dev_err_probe(ctrl->dev, -EINVAL,
+ 					     "%s: parent %d not registered\n",
+@@ -710,7 +771,7 @@ static struct clk_hw *bl808_register_composite(struct bl808_ctrl *ctrl,
+ 
+ 		if (!mux)
+ 			return ERR_PTR(-ENOMEM);
+-		mux->map = ctrl->map;
++		mux->map = d->mux_pds ? ctrl->pds : ctrl->map;
+ 		mux->reg = d->mux_reg;
+ 		mux->shift = d->mux_shift;
+ 		mux->width = d->mux_width;
+@@ -857,6 +918,16 @@ static int bl808_clk_probe(struct platform_device *pdev)
+ 	if (IS_ERR(ctrl.map))
+ 		return dev_err_probe(dev, PTR_ERR(ctrl.map), "no regmap\n");
+ 
++	if (cd->regs == BL808_REGS_GLB) {
++		struct device_node *np = dev->of_node;
++
++		ctrl.pds = syscon_regmap_lookup_by_phandle_optional(np,
++								    "bflb,pds");
++		if (IS_ERR(ctrl.pds))
++			return dev_err_probe(dev, PTR_ERR(ctrl.pds),
++					     "no PDS regmap\n");
++	}
++
+ 	ctrl.data = devm_kzalloc(dev, struct_size(ctrl.data, hws, num_exported),
+ 				 GFP_KERNEL);
+ 	ctrl.hws = devm_kcalloc(dev, cd->num_clks, sizeof(*ctrl.hws), GFP_KERNEL);
+@@ -868,6 +939,9 @@ static int bl808_clk_probe(struct platform_device *pdev)
+ 		struct clk_parent_data pd[ARRAY_SIZE(d->parents)] = { };
+ 		struct clk_hw *hw;
+ 
++		if (d->mux_pds && !ctrl.pds)
++			continue;
++
+ 		ret = bl808_parent_data(&ctrl, d, pd);
+ 		if (ret)
+ 			return ret;
+-- 
+2.43.0
+
