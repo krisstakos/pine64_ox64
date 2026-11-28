@@ -1,0 +1,48 @@
+From 1da0eeeb511ed11042c3ef23d6e26b1fa6024440 Mon Sep 17 00:00:00 2001
+From: ox64-dev <ox64-dev@example.invalid>
+Date: Sat, 28 Nov 2026 13:43:16 +0000
+Subject: [PATCH] fixup! pwm: Add Bouffalo Lab BL808 PWM driver
+
+The counter stops only at the end of the current period, so a fixed
+10 ms wait fails for periods longer than that: disabling a 50 Hz
+output returned -ETIMEDOUT most of the time. Wait for two periods
+plus the old margin.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/pwm/pwm-bflb.c | 13 +++++++++++--
+ 1 file changed, 11 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/pwm/pwm-bflb.c b/drivers/pwm/pwm-bflb.c
+index 21b37651c95a..e75739012ca5 100644
+--- a/drivers/pwm/pwm-bflb.c
++++ b/drivers/pwm/pwm-bflb.c
+@@ -113,14 +113,23 @@ static void bflb_pwm_read_timebase(struct bflb_pwm *bp, u16 *div, u16 *period)
+ 
+ static int bflb_pwm_counter_stop(struct bflb_pwm *bp)
+ {
++	u64 timeout_us;
++	u16 div, period;
+ 	u32 val;
+ 
++	/*
++	 * The counter stops only at the end of the current period, which
++	 * can be up to (2^16 - 1)^2 clock cycles long: wait for two periods.
++	 */
++	bflb_pwm_read_timebase(bp, &div, &period);
++	timeout_us = BFLB_PWM_STOP_TIMEOUT_US +
++		     div64_ul(2ULL * div * period * USEC_PER_SEC, bp->rate);
++
+ 	val = readl(bp->base + BFLB_PWM_CONFIG0);
+ 	writel(val | BFLB_PWM_STOP_EN, bp->base + BFLB_PWM_CONFIG0);
+ 
+ 	return readl_poll_timeout(bp->base + BFLB_PWM_CONFIG0, val,
+-				  val & BFLB_PWM_STS_STOP, 10,
+-				  BFLB_PWM_STOP_TIMEOUT_US);
++				  val & BFLB_PWM_STS_STOP, 10, timeout_us);
+ }
+ 
+ static int bflb_pwm_counter_start(struct bflb_pwm *bp)
+-- 
+2.43.0
+
