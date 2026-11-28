@@ -224,7 +224,7 @@ case "${1:-help}" in
     kmake olddefconfig
     for opt in ARCH_BOUFFALOLAB SOC_BOUFFALOLAB SERIAL_BFLB SERIAL_BFLB_CONSOLE MMC_SDHCI_BFLB \
                PINCTRL_BFLB_GPIO BFLB_IPC I2C_BFLB I2C_CHARDEV SPI_BFLB SPI_SPIDEV USB_FOTG210_HCD USB_FOTG210_UDC \
-               BFLB_DMA SND_SOC_BL808_I2S CFG80211 BFLB_WIFI; do
+               BFLB_DMA SND_SOC_BL808_I2S CFG80211 BFLB_WIFI BFLB_WATCHDOG; do
         printf '  %-22s %s\n' "$opt" "$(grep -E "^(# )?CONFIG_$opt[= ]" "$KOUT/.config" | head -1)"
     done
     ;;

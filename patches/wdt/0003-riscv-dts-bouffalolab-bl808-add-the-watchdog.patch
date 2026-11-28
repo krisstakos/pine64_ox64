@@ -1,0 +1,49 @@
+From fd7933f973df7f21eb33bb148ef314ab8a57c905 Mon Sep 17 00:00:00 2001
+From: ox64-dev <ox64-dev@example.invalid>
+Date: Sat, 28 Nov 2026 13:26:46 +0000
+Subject: [PATCH 3/3] riscv: dts: bouffalolab: bl808: add the watchdog
+
+Add the 32.768 kHz always-on clock and the watchdog in the MCU timer
+block, with the timer gate as its bus clock.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ arch/riscv/boot/dts/bouffalolab/bl808.dtsi | 15 +++++++++++++++
+ 1 file changed, 15 insertions(+)
+
+diff --git a/arch/riscv/boot/dts/bouffalolab/bl808.dtsi b/arch/riscv/boot/dts/bouffalolab/bl808.dtsi
+index 544b99bb4f46..7da2fccbf03a 100644
+--- a/arch/riscv/boot/dts/bouffalolab/bl808.dtsi
++++ b/arch/riscv/boot/dts/bouffalolab/bl808.dtsi
+@@ -46,6 +46,14 @@ xtal: xtal-clk {
+ 		#clock-cells = <0>;
+ 	};
+ 
++	/* the always-on 32.768 kHz clock (RC32K or crystal, set by the boot code) */
++	f32k: f32k-clk {
++		compatible = "fixed-clock";
++		clock-frequency = <32768>;
++		clock-output-names = "f32k";
++		#clock-cells = <0>;
++	};
++
+ 	sdh: sdh-clk {
+ 		compatible = "fixed-clock";
+ 		clock-frequency = <96000000>;
+@@ -104,6 +112,13 @@ uart0: serial@30002000 {
+ 			status = "disabled";
+ 		};
+ 
++		watchdog@2000a500 {
++			compatible = "bflb,bl808-wdt";
++			reg = <0x2000a500 0x100>;
++			clocks = <&f32k>, <&glb_clk BL808_GLB_GATE_TIMER>;
++			clock-names = "f32k", "bus";
++		};
++
+ 		uart1: serial@0x2000AA00 {
+ 			compatible = "bflb,bl808-uart";
+ 			reg = <0x2000AA00 0x0100>;
+-- 
+2.43.0
+

@@ -1,0 +1,112 @@
+From 4e3724f4eae45f34aef55a134fbcc3909e922861 Mon Sep 17 00:00:00 2001
+From: ox64-dev <ox64-dev@example.invalid>
+Date: Sat, 28 Nov 2026 13:24:21 +0000
+Subject: [PATCH] firmware: bflb-m0-fw: restore the M0 boot address once the M0
+ runs
+
+The previous fix put the boot ROM address back from a reboot notifier,
+which covers reboot but not a watchdog reset: after one, the M0 started
+in the Wi-Fi firmware still sitting in PSRAM, and the board never came
+back. The M0 reads PDS_CPU_CORE_CFG14 only as it leaves reset, so write
+the original value back right after releasing it instead. Any chip
+reset then goes through the boot ROM, and the notifier is not needed.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/firmware/bflb-m0-fw.c | 52 ++++++++---------------------------
+ 1 file changed, 12 insertions(+), 40 deletions(-)
+
+diff --git a/drivers/firmware/bflb-m0-fw.c b/drivers/firmware/bflb-m0-fw.c
+index cb811f2a137f..48d07d338896 100644
+--- a/drivers/firmware/bflb-m0-fw.c
++++ b/drivers/firmware/bflb-m0-fw.c
+@@ -8,7 +8,6 @@
+ #include <linux/firmware/bflb-m0-fw.h>
+ #include <linux/delay.h>
+ #include <linux/io.h>
+-#include <linux/reboot.h>
+ 
+ #define GLB_BASE 0x20000000
+ #define PDS_BASE 0x2000e000
+@@ -20,43 +19,6 @@
+ #define GLB_SWRST_CFG2_OFFSET		(0x548)
+ #define GLB_REG_CTRL_CPU_RESET_POS	(1U)
+ 
+-/*
+- * The M0 reset address lives in the PDS block, which a chip reset does
+- * not clear. Once it points at firmware in PSRAM, a software reset makes
+- * the M0 start there, before anything has set up the PSRAM controller,
+- * and the chip never boots again. Put the boot ROM address back before
+- * the system reboots.
+- */
+-static u32 __iomem *bflb_m0_rst_addr;
+-static u32 bflb_m0_boot_addr;
+-
+-static int bflb_m0_reboot(struct notifier_block *nb, unsigned long action,
+-			  void *data)
+-{
+-	writel(bflb_m0_boot_addr, bflb_m0_rst_addr);
+-	return NOTIFY_DONE;
+-}
+-
+-static struct notifier_block bflb_m0_reboot_nb = {
+-	.notifier_call = bflb_m0_reboot,
+-};
+-
+-static void bflb_m0_save_boot_addr(void)
+-{
+-	void __iomem *reg;
+-
+-	if (bflb_m0_rst_addr)
+-		return;
+-	reg = ioremap(PDS_BASE + PDS_CPU_CORE_CFG14_OFFSET, sizeof(u32));
+-	if (!reg) {
+-		pr_warn("bflb-m0-fw: cannot map the M0 reset address, reboot may hang\n");
+-		return;
+-	}
+-	bflb_m0_boot_addr = readl(reg);
+-	bflb_m0_rst_addr = reg;
+-	register_reboot_notifier(&bflb_m0_reboot_nb);
+-}
+-
+ int bflb_halt_m0(void)
+ {
+ 	int ret = 0;
+@@ -95,7 +57,7 @@ int bflb_reset_m0(u32 reset_addr)
+ 	int ret = 0;
+ 	u8 __iomem *glb_base = NULL;
+ 	u8 __iomem *pds_base = NULL;
+-	u32 tmp;
++	u32 boot_addr, tmp;
+ 
+ 	if ((glb_base = ioremap(GLB_BASE, 0x1000)) == NULL ||
+ 			(pds_base = ioremap(PDS_BASE, 0x1000)) == NULL) {
+@@ -103,7 +65,7 @@ int bflb_reset_m0(u32 reset_addr)
+ 		goto cleanup;
+ 	}
+ 
+-	bflb_m0_save_boot_addr();
++	boot_addr = readl(pds_base + PDS_CPU_CORE_CFG14_OFFSET);
+ 	/* set reset address */
+ 	writel(reset_addr, pds_base + PDS_CPU_CORE_CFG14_OFFSET);
+ 	/* enable M0 clock */
+@@ -116,6 +78,16 @@ int bflb_reset_m0(u32 reset_addr)
+ 	tmp |= BIT(GLB_REG_CTRL_CPU_RESET_POS);
+ 	writel(tmp, glb_base + GLB_SWRST_CFG2_OFFSET);
+ 
++	/*
++	 * The M0 reads its reset address only as it leaves reset, and PDS
++	 * keeps the register across a chip reset. Left pointing at the
++	 * firmware, any later chip reset (reboot, watchdog) restarts the M0
++	 * straight in that firmware instead of the boot ROM, and nothing
++	 * boots the D0 again. Put the boot ROM address back once the M0 runs.
++	 */
++	udelay(100);
++	writel(boot_addr, pds_base + PDS_CPU_CORE_CFG14_OFFSET);
++
+ cleanup:
+ 	if (glb_base)
+ 		iounmap(glb_base);
+-- 
+2.43.0
+
