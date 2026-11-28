@@ -312,7 +312,8 @@ Routes that do not work:
 
 ## Clock consumers
 
-Since 2026-11-28 every enabled peripheral takes its clock from the clock driver
+Since 2026-11-28 every enabled peripheral takes its clock from the clock driver;
+no fixed-clock placeholders are left apart from `xtal` and the audio codec's `aupll_fixed`
 (`ox64/clk-consumers`, patches in `patches/clk-consumers/`):
 
 | Node | Clock | Rate |
@@ -322,7 +323,8 @@ Since 2026-11-28 every enabled peripheral takes its clock from the clock driver
 | spi1 | `mm_glb BL808_MM_SPI` | 160 MHz |
 | uart1 (MCU UART2, ttyS1) | `glb_clk BL808_GLB_MCU_UART` | 40 MHz at probe |
 | pwm0 | `xtal` (counter) + `glb_clk BL808_GLB_GATE_PWM` (bus) | 40 MHz |
-| sdhci0, dma0 | unchanged (`sdh` placeholder, `gate_dma0`) | |
+| sdhci0 | `glb_clk BL808_GLB_SDH` (Wi-Fi PLL / 10) | 96 MHz (card at 48 MHz, high speed) |
+| dma0 | `glb_clk BL808_GLB_GATE_DMA0` | |
 
 - **MCU system clock** (new in the clock driver, read-only because the M0 runs
   on it), as `Clock_System_Clock_Get()` in the Sipeed M1s SDK
@@ -341,5 +343,6 @@ Since 2026-11-28 every enabled peripheral takes its clock from the clock driver
   that, so ttyS1 then runs at twice its baud rate (measured: 1200 baud set,
   426 us bits). ttyS1 has no pins on the Ox64, so nothing uses it today.
 - Tests on the converted kernel: SPI, GPIO and PWM loopback (TESTING.md), I2C
-  scan, hwrng, SD read, Wi-Fi ping, reboot: all pass.
+  scan, hwrng, SD read, Wi-Fi ping, reboot: all pass. SD host clock: 64 MiB
+  write, drop caches, read back, md5 match.
 
