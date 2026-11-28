@@ -57,6 +57,9 @@ Branches (in src/linux):
   console-baud <rate>  set the Linux console speed in out/kernel/*.dtb (e.g. 115200).
                        CONSOLE_BAUD=<rate> ./ox64 kernel build does the same on each
                        build. OpenSBI and U-Boot keep printing at 2000000.
+  spidev               add a spidev on SPI1 (/dev/spidev0.0) to out/kernel/*ox64*.dtb,
+                       from scripts/dts/ox64-spidev.dtso. ./ox64 kernel build does it
+                       on each build unless SPIDEV=0.
 EOF
 }
 
@@ -234,6 +237,7 @@ case "${1:-help}" in
     cp "$KOUT/arch/riscv/boot/Image" "$DEST/"
     cp "$KOUT/arch/riscv/boot/dts/$DTB" "$DEST/" 2>/dev/null \
         || echo "!! $DTB not built (no BL808 DT in this tree?)"
+    [ "${SPIDEV:-1}" = 0 ] || "$0" spidev
     [ -z "${CONSOLE_BAUD:-}" ] || "$0" console-baud "$CONSOLE_BAUD"
     echo ">> kernel $(kmake -s kernelrelease) from $KTREE, branch $(g branch --show-current) -> ${DEST#/work/}"
     ls -la "$DEST"
@@ -257,6 +261,22 @@ case "${1:-help}" in
         fdtput -t s "$dtb" /chosen stdout-path "serial0:${rate}n8"
         echo ">> $(basename "$dtb"): $args"
     done
+    ;;
+  spidev)
+    # A local tweak like console-baud: userspace SPI without a fake device in
+    # the kernel's DTS. The overlay targets the SPI1 node by path.
+    ovl=/work/scripts/dts/ox64-spidev.dtso
+    dtbo=$(mktemp --suffix=.dtbo)
+    dtc -q -I dts -O dtb -o "$dtbo" "$ovl"
+    found=
+    for dtb in "$DEST"/*ox64*.dtb; do
+        [ -f "$dtb" ] || continue
+        found=1
+        fdtoverlay -i "$dtb" -o "$dtb" "$dtbo"
+        echo ">> $(basename "$dtb"): spidev on SPI1 ($(fdtget "$dtb" /soc/spi@30008000/spidev@0 compatible))"
+    done
+    rm -f "$dtbo"
+    [ -n "$found" ] || { echo "no Ox64 DTB in ${DEST#/work/}, run ./ox64 kernel build"; exit 1; }
     ;;
   help|*) usage ;;
 esac

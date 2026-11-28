@@ -198,12 +198,11 @@ one build directory.
     should show function 18 in bits 12:8 (e.g. `0x00401203`).
 - **Loopback test** (no device needed):
   - Power off, then bridge pin 25 to pin 21.
-  - Give the controller a spidev child. Keep it out of the topic branches
-    (a local tweak or a `TEST ONLY` commit on the test branch).
-    `rohm,dh2228fv` is a compatible that spidev binds to:
-    ```
-    &spi1 { spidev@0 { compatible = "rohm,dh2228fv"; reg = <0>; spi-max-frequency = <1000000>; }; };
-    ```
+  - `/dev/spidev0.0` is there already: `./ox64 kernel build` applies the local
+    overlay `scripts/dts/ox64-spidev.dtso` to the Ox64 DTB (`SPIDEV=0` skips
+    it; `./ox64 kernel spidev` applies it to an existing build). It stays out
+    of the kernel tree because it describes no real device (`rohm,dh2228fv`
+    is just a compatible that spidev binds to).
   - The rootfs has no `spidev_test`, so use `scripts/board/spi-loopback.py`
     (python3 is on the rootfs). With no network, send it over the console as
     base64. From the repo root, with the console on `/dev/ttyACM1` and logged

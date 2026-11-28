@@ -1,0 +1,31 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * Local overlay, not for upstream: a spidev on SPI1 so /dev/spidev0.0 exists
+ * for userspace SPI (spidev_test, Python, ...). Ox64 header pins: 25 MOSI,
+ * 21 MISO, 24 SCK, 22 CS (a GPIO chip select, set in the board DTS).
+ *
+ * spidev refuses a plain "spidev" compatible, and upstream DTs may only
+ * describe real devices, so this stays out of the kernel tree.
+ * "rohm,dh2228fv" is one of the IDs spidev binds to.
+ *
+ * Applied by ./ox64 kernel build (SPIDEV=0 skips it) or ./ox64 kernel spidev.
+ * Targets the node by path: the kernel builds its DTBs without __symbols__.
+ */
+/dts-v1/;
+/plugin/;
+
+/ {
+	fragment@0 {
+		target-path = "/soc/spi@30008000";
+		__overlay__ {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			spidev@0 {
+				compatible = "rohm,dh2228fv";
+				reg = <0>;
+				spi-max-frequency = <10000000>;
+			};
+		};
+	};
+};
