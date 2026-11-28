@@ -74,7 +74,7 @@ messages. The topics own disjoint files, so they merge without conflicts.
 | `ox64/pwm-bflb` | **new:** PWM driver (4 channels, shared period, waveform API with duty offset) + binding + DTS (channel 1 on GPIO26 on Ox64), on top of dts-bl808 | written here; builds clean, 0 warnings in integration, checkpatch clean, dt_binding_check clean; not yet board-tested |
 | `ox64/wifi-bflb` | **new:** cfg80211 fullmac Wi-Fi driver (`bflb_wifi`) for the M0 Wi-Fi firmware + binding + DTS, on top of dts-bl808 + firmware-m0-loader. See [Wi-Fi](#wi-fi) | written here; builds clean (W=1); not yet board-tested |
 | `ox64/reboot-bflb` | **new:** `syscon-reboot` node (GLB_SWRST_CFG2 power-on reset), on top of dma-bflb for the GLB syscon node. Needs the firmware-m0-loader fix. See [Reboot](#reboot) | written here; board-tested 2026-11-28 (`reboot` comes back, 4/4) |
-| `ox64/integration` | `origin/master` + merge of all `ox64/*` | **builds clean, 0 warnings; not yet boot-tested** |
+| `ox64/integration` | `origin/master` + merge of all `ox64/*` | builds clean, 0 warnings; **boot-tested 2026-11-28** (d8913c37a9a4): same drivers bind as on the test kernel plus the clock controllers; SD, Wi-Fi (STA), hwrng, I2C bus scan, PWM sysfs and `reboot` work. Only SDH and DMA0 take clocks from the clock driver so far; the other drivers still use fixed DT clocks, and the MCU bus gates report rate 0 (bus clock not modelled) |
 | `ox64-ref/openbouffalo-v6.5` | the untouched stack on v6.5 | known-good reference |
 
 Typical loop:
@@ -131,9 +131,9 @@ onto `origin/master` (one at a time), then `./ox64 kernel integrate`.
 Step-by-step board testing guide: [TESTING.md](TESTING.md)
 
 
-- **Boot-test `ox64/integration` on the board.** It compiles, but the drivers are
-  2023 WIP code and nobody has run them on 7.x. Use the
-  `ox64-ref/openbouffalo-v6.5` kernel as the known-good comparison.
+- `ox64/integration` boots on the board (2026-11-28). Next: move the UART, SPI,
+  I2C and PWM drivers and their DT nodes onto the clock driver, and model the MCU
+  bus clock so the GLB gates get a rate.
 - Upstreaming to-do from `kernel check`: no binding schemas for `bflb,bl808-sdhci`,
   `bflb,pinctrl`, `bflb-ipc`, `bflb,bl808-mcu-irq`, `bflb,seceng`; the `bflb`
   vendor prefix is not registered; unit addresses like `@0x200008C4` are not valid DT style;
