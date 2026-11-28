@@ -1,0 +1,37 @@
+From fc9e8f7b5c8a9cb4b04badda0c2ffac9437e291b Mon Sep 17 00:00:00 2001
+From: ox64-dev <ox64-dev@example.invalid>
+Date: Sat, 28 Nov 2026 09:07:12 +0000
+Subject: [PATCH] riscv: dts: bouffalolab: bl808: add a syscon-reboot node
+
+Setting REG_CTRL_PWRON_RST in GLB_SWRST_CFG2 power-on resets the chip
+and boots it from the boot ROM again. Clear REG_CTRL_CPU_RESET in the
+same write: the M0 firmware loader leaves it set.
+
+Without a restart handler, reboot hangs at "Restarting system".
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ arch/riscv/boot/dts/bouffalolab/bl808.dtsi | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+diff --git a/arch/riscv/boot/dts/bouffalolab/bl808.dtsi b/arch/riscv/boot/dts/bouffalolab/bl808.dtsi
+index 34d105529474..2b17224bd7fe 100644
+--- a/arch/riscv/boot/dts/bouffalolab/bl808.dtsi
++++ b/arch/riscv/boot/dts/bouffalolab/bl808.dtsi
+@@ -213,4 +213,13 @@ glb_clk: clock-controller {
+ 			      "cpupll_div2p5", "cpupll_div4", "cpupll_div5";
+ 		#clock-cells = <1>;
+ 	};
++
++	/* GLB_SWRST_CFG2: pulse REG_CTRL_PWRON_RST, release CPU_RESET */
++	reboot {
++		compatible = "syscon-reboot";
++		regmap = <&glb>;
++		offset = <0x548>;
++		mask = <0x3>;
++		value = <0x1>;
++	};
+ };
+-- 
+2.43.0
+
