@@ -3,7 +3,8 @@
 # BLAI model, runs it alone on the BLAI-100 with pseudo-random input and
 # compares the result with a Python model of the layer.
 #   npu-layer-test.py prep MODEL.blai LAYER DIR   -> DIR/{inst,bias,weights,input}.bin, DIR/job
-#   (on the board: sh npu-layer-run.sh DIR      -> DIR/output.bin)
+#   (on the board: npu-accel-run DIR [repeat]   -> DIR/output.bin, accel driver;
+#    or sh npu-layer-run.sh DIR with the old bflb-npu debugfs driver)
 #   npu-layer-test.py check DIR
 # Layout facts used (checked against the model sizes): biases are one byte
 # per output channel, padded to 4 channels; weights are one byte each,
