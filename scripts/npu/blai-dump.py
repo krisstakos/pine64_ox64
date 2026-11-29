@@ -4,7 +4,7 @@
 # instruction of the CPU stream (patch memory, flags) and the NPU layer
 # instructions. Input: a raw .blai file, or a C header from the SDK's
 # dsp2_cli_demo/include/models with a blai_model_bin[] array.
-#   blai-dump.py model.blai|model.h [--split DIR]
+#   blai-dump.py model.blai|model.h [--split DIR] [--raw OUT.blai]
 import re, struct, sys, os
 
 def load(path):
@@ -70,3 +70,6 @@ if '--split' in sys.argv:
     os.makedirs(d, exist_ok=True)
     for n, b in parts.items():
         open(os.path.join(d, n + '.bin'), 'wb').write(b)
+
+if '--raw' in sys.argv:
+    open(sys.argv[sys.argv.index('--raw') + 1], 'wb').write(data)
