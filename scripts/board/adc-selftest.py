@@ -2,7 +2,7 @@
 # GPADC check without wiring: drive an ADC pin as a GPIO output and read the
 # same pad through IIO, then read the battery channel. The ADC driver owns
 # the pin, so the test switches it to a GPIO output with devmem and puts
-# the analog setting back afterwards.
+# the analog setting back afterwards. Also checks the chip temperature.
 #   python3 adc-selftest.py [gpio] [adc_channel]
 # Default: GPIO18 = ADC9 (header pin 34). Leave the pin unconnected.
 # Exit status 1 if a reading is out of range.
@@ -33,6 +33,12 @@ ok = True
 lo, avg, hi = mv(18)
 good = 2900 < avg < 3500 and hi - lo < 50
 print(f'vbat (3.3 V rail): {avg:7.1f} mV (min {lo:.1f} max {hi:.1f}) {"OK" if good else "BAD"}')
+ok &= good
+
+t = [int(rd('in_temp_input')) / 1000 for _ in range(4)]
+good = 15 < min(t) and max(t) < 95 and max(t) - min(t) < 5
+print(f'chip temperature: {sum(t) / 4:5.1f} C (min {min(t):.1f} max {max(t):.1f}) '
+      f'{"OK" if good else "BAD"}')
 ok &= good
 
 old = devmem(CFG)

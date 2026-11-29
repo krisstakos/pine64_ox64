@@ -1,0 +1,29 @@
+From 4073b7750d0bc607a1b658aa2270c83918ba152c Mon Sep 17 00:00:00 2001
+From: ox64-dev <ox64-dev@example.invalid>
+Date: Sun, 29 Nov 2026 12:59:43 +0000
+Subject: [PATCH] fixup! dt-bindings: clock: Add Bouffalo Lab BL808 clock
+ controllers
+
+Add the GPADC clock and the GPIP (GPADC/GPDAC) bus gate.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ include/dt-bindings/clock/bflb,bl808-clk.h | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/include/dt-bindings/clock/bflb,bl808-clk.h b/include/dt-bindings/clock/bflb,bl808-clk.h
+index 049cec9ea170..c7db8975a00b 100644
+--- a/include/dt-bindings/clock/bflb,bl808-clk.h
++++ b/include/dt-bindings/clock/bflb,bl808-clk.h
+@@ -60,6 +60,8 @@
+ #define BL808_GLB_GATE_SDH		37
+ #define BL808_GLB_GATE_EMAC		38
+ #define BL808_GLB_MCU_UART		39
++#define BL808_GLB_GPADC			40
++#define BL808_GLB_GATE_GPIP		41
+ 
+ /* MM_GLB: D0 (multimedia) domain clocks */
+ #define BL808_MM_XCLK			0
+-- 
+2.43.0
+

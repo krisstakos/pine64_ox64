@@ -1,0 +1,83 @@
+From 5c7e6819dec4f2d0b257b2fe3c753703da909d30 Mon Sep 17 00:00:00 2001
+From: ox64-dev <ox64-dev@example.invalid>
+Date: Sun, 29 Nov 2026 12:59:43 +0000
+Subject: [PATCH] fixup! clk: bouffalolab: Add BL808 clock driver
+
+Add the GPADC clock (GLB_ADC_CFG0: audio PLL or XCLK, a 6-bit divider
+and an enable bit) and the GPIP bus gate (CGEN_CFG1 bit 2), so the ADC
+driver can take them instead of relying on the boot code.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/clk/bouffalolab/clk-bl808.c | 34 +++++++++++++++++++++--------
+ 1 file changed, 25 insertions(+), 9 deletions(-)
+
+diff --git a/drivers/clk/bouffalolab/clk-bl808.c b/drivers/clk/bouffalolab/clk-bl808.c
+index 12bd1a0b02ea..8be816df44e4 100644
+--- a/drivers/clk/bouffalolab/clk-bl808.c
++++ b/drivers/clk/bouffalolab/clk-bl808.c
+@@ -41,6 +41,7 @@
+ #define CCI_CPUPLL_CFG0		0x7d0
+ 
+ #define GLB_SYS_CFG0		0x090
++#define GLB_ADC_CFG0		0x110
+ #define GLB_UART_CFG0		0x150
+ #define GLB_CGEN_CFG0		0x580
+ #define GLB_CGEN_CFG1		0x584
+@@ -59,15 +60,15 @@
+ #define MM_CLK_CTRL_PERI3	0x18
+ 
+ /* internal clocks, after the exported IDs */
+-#define GLB_M_SEC		(BL808_GLB_MCU_UART + 1)
+-#define GLB_M_DMA		(BL808_GLB_MCU_UART + 2)
+-#define GLB_MCU_PLL		(BL808_GLB_MCU_UART + 3)
+-#define GLB_MCU_ROOT		(BL808_GLB_MCU_UART + 4)
+-#define GLB_MCU_HCLK		(BL808_GLB_MCU_UART + 5)
+-#define GLB_MCU_PBCLK		(BL808_GLB_MCU_UART + 6)
+-#define GLB_MCU_UART_SEL	(BL808_GLB_MCU_UART + 7)
+-#define GLB_NR_EXPORTED		(BL808_GLB_MCU_UART + 1)
+-#define GLB_NR_CLKS		(BL808_GLB_MCU_UART + 8)
++#define GLB_M_SEC		(BL808_GLB_GATE_GPIP + 1)
++#define GLB_M_DMA		(BL808_GLB_GATE_GPIP + 2)
++#define GLB_MCU_PLL		(BL808_GLB_GATE_GPIP + 3)
++#define GLB_MCU_ROOT		(BL808_GLB_GATE_GPIP + 4)
++#define GLB_MCU_HCLK		(BL808_GLB_GATE_GPIP + 5)
++#define GLB_MCU_PBCLK		(BL808_GLB_GATE_GPIP + 6)
++#define GLB_MCU_UART_SEL	(BL808_GLB_GATE_GPIP + 7)
++#define GLB_NR_EXPORTED		(BL808_GLB_GATE_GPIP + 1)
++#define GLB_NR_CLKS		(BL808_GLB_GATE_GPIP + 8)
+ 
+ #define MM_RC32M		(BL808_MM_SPI + 1)
+ #define MM_CPU_SEL		(BL808_MM_SPI + 2)
+@@ -619,6 +620,18 @@ static const struct bl808_clk_desc bl808_glb_clks[] = {
+ 	  .div_width = 3, .div_en_bit = -1, .div_ro = true,
+ 	  .gate_reg = GLB_UART_CFG0, .gate_mask = BIT(4) },
+ 
++	/*
++	 * GPADC "32M" clock: audio PLL or XCLK, divided by n + 1. HBN_PIR_CFG
++	 * (GPADC_CS) can put the ADC on f32k instead; the boot code leaves it
++	 * on this clock.
++	 */
++	{ .type = BL808_COMPOSITE, .id = BL808_GLB_GPADC, .name = "glb_gpadc",
++	  .parents = { EXT(GLB_IN_AUPLL_OUT), EXT(GLB_IN_XTAL) },
++	  .num_parents = 2, .mux_reg = GLB_ADC_CFG0, .mux_shift = 7,
++	  .mux_width = 1, .div_reg = GLB_ADC_CFG0, .div_shift = 0,
++	  .div_width = 6, .div_en_bit = -1, .gate_reg = GLB_ADC_CFG0,
++	  .gate_mask = BIT(8) },
++
+ 	/* bus clock gates, as GLB_PER_Clock_UnGate() of the vendor SDK */
+ 	GATE(GLB_M_SEC, "m_sec", GLB_CGEN_CFG0, BIT(2)),
+ 	GATE(GLB_M_DMA, "m_dma", GLB_CGEN_CFG0, BIT(3)),
+@@ -646,6 +659,9 @@ static const struct bl808_clk_desc bl808_glb_clks[] = {
+ 	       BIT(21)),
+ 	GATE_P(BL808_GLB_GATE_I2S, "gate_i2s", GLB_MCU_PBCLK, GLB_CGEN_CFG1,
+ 	       BIT(27)),
++	/* GPADC and GPDAC registers (GPIP block) */
++	GATE_P(BL808_GLB_GATE_GPIP, "gate_gpip", GLB_MCU_PBCLK, GLB_CGEN_CFG1,
++	       BIT(2)),
+ 	GATE(BL808_GLB_GATE_USB, "gate_usb", GLB_CGEN_CFG1, BIT(13)),
+ 	GATE(BL808_GLB_GATE_AUDIO, "gate_audio", GLB_CGEN_CFG2, BIT(21)),
+ 	GATE(BL808_GLB_GATE_AUPDM, "gate_aupdm", GLB_CGEN_CFG1, BIT(28)),
+-- 
+2.43.0
+

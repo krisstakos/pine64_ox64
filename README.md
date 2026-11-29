@@ -338,7 +338,8 @@ firmware-m0-loader fix as `0009`). Facts checked on the board:
 
 ## ADC
 
-`ox64/adc-bflb` (patches in [patches/adc/](patches/adc/)) adds an IIO driver
+`ox64/adc-bflb` (patches in [patches/adc/](patches/adc/); 0005-0006 are the
+clock fixups for `ox64/clk-bflb`) adds an IIO driver
 for the BL808 GPADC, based on the bl_mcu_sdk `bflb_adc.c` sequence.
 
 - Ox64 inputs (from the Pine64 pinout): header pin 29 = GPIO11 = ADC3 and
@@ -350,16 +351,31 @@ for the BL808 GPADC, based on the bl_mcu_sdk `bflb_adc.c` sequence.
 - Range 0..3.2 V (3.2 V reference), 16-bit results, about ±3 mV noise.
   Near full scale it reads about 1.8 % low (3.12 V for the 3.18 V rail).
 - Registers: control in AON at 0x2000F90C, result FIFO in GPIP at
-  0x20002000, gain trim in efuse word 0x200560F0 bits [25:14] (differs per chip). The ADC clock (GLB_ADC_CFG0 = 0x181, XCLK/2) is left as
-  the boot code sets it; the clock driver does not model it yet.
+  0x20002000, gain trim in efuse word 0x200560F0 bits [25:14] (differs per chip).
+- Clocks: `clocks = <&glb_clk BL808_GLB_GPADC>, <&glb_clk BL808_GLB_GATE_GPIP>`
+  (`adc`, `bus`; both optional in the driver). `glb_gpadc` is GLB_ADC_CFG0
+  0x20000110: mux bit 7 (0 audio PLL, 1 XCLK), divider [5:0] (n+1), enable
+  bit 8; the boot code leaves 0x181 = XCLK/2 = 20 MHz. `gate_gpip` is
+  CGEN_CFG1 bit 2. HBN_PIR_CFG (0x2000F020) GPADC_CS bit 8 could move the
+  ADC to f32k; it reads 0 (GLB clock) and is not modelled.
+- Chip temperature: `in_temp_input` (m°C, label `chip`). The vendor SDK
+  method: internal diode on channel 14, 2.0 V reference, PGA VCM 3, dither,
+  two conversions at the two bias currents (CONFIG2 TSVBE_LOW 0/1),
+  temp = (|v0 - v1| x 2048/gain - offset) / 7.753. Offset from the trim
+  word bits [11:0] (enable bit 13, parity bit 12; differs per chip, SDK
+  default 2042). The driver saves the voltage setup, drops one pair, averages
+  four and restores; about 75 ms per read. Measured: 52 °C idle, 58-60 °C
+  under full CPU load, ±1 °C between reads. Absolute accuracy not checked
+  against a reference thermometer. 500+ back-to-back reads with Wi-Fi up:
+  no packet loss, so the M0 firmware does not seem to use the ADC.
 - Pitfall: the vendor init only read-modify-writes gpadc_reg_cmd. Stale
   mic/sensor-test bits there route a test signal in and every channel
   reads full scale, so the driver writes the reset value 0xF78 first.
 - Pitfall: Python mmap of /dev/mem does byte accesses, which these
   registers don't support (reads return the low byte, writes corrupt).
   Use devmem.
-- Not done: temperature sensor (needs the efuse TSEN offset and a
-  two-step measurement), scan mode, DMA, interrupts, differential mode.
+- Not done: scan mode, DMA, interrupts (GPADC IRQ is M0 IRQ 25), buffered
+  IIO, differential mode, a thermal zone for the temperature.
 
 ## Clock consumers
 
