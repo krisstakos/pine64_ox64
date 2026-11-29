@@ -1,0 +1,80 @@
+From c95388d8e33fd1fbdc7101b22d1183eb8de4d0f1 Mon Sep 17 00:00:00 2001
+From: ox64-dev <ox64-dev@example.invalid>
+Date: Sun, 29 Nov 2026 15:28:16 +0000
+Subject: [PATCH 29/30] fixup! iio: adc: add Bouffalo Lab BL808 GPADC driver
+
+Pass the negative input in the temperature conversions too, and index
+the differential channels with a counter.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/iio/adc/bflb-gpadc.c | 15 +++++++--------
+ 1 file changed, 7 insertions(+), 8 deletions(-)
+
+diff --git a/drivers/iio/adc/bflb-gpadc.c b/drivers/iio/adc/bflb-gpadc.c
+index fffab15b63c1..c34ae4f4575b 100644
+--- a/drivers/iio/adc/bflb-gpadc.c
++++ b/drivers/iio/adc/bflb-gpadc.c
+@@ -249,11 +249,11 @@ static int bflb_gpadc_tsen_diff(struct bflb_gpadc *adc, int *diff)
+ 	int v0, v1, ret;
+ 
+ 	bflb_gpadc_update(adc->aon + GPADC_CONFIG2, GPADC_TSVBE_LOW, 0);
+-	ret = bflb_gpadc_convert(adc, GPADC_CHAN_TSEN, &v0);
++	ret = bflb_gpadc_convert(adc, GPADC_CHAN_TSEN, GPADC_CHAN_GND, &v0);
+ 	if (ret)
+ 		return ret;
+ 	bflb_gpadc_update(adc->aon + GPADC_CONFIG2, 0, GPADC_TSVBE_LOW);
+-	ret = bflb_gpadc_convert(adc, GPADC_CHAN_TSEN, &v1);
++	ret = bflb_gpadc_convert(adc, GPADC_CHAN_TSEN, GPADC_CHAN_GND, &v1);
+ 	if (ret)
+ 		return ret;
+ 
+@@ -566,8 +566,8 @@ static int bflb_gpadc_add_diff_channels(struct device *dev,
+ 					struct iio_dev *indio_dev)
+ {
+ 	const unsigned int nfixed = ARRAY_SIZE(bflb_gpadc_channels);
+-	struct iio_chan_spec *chans, *chan;
+-	unsigned int n;
++	struct iio_chan_spec *chans;
++	unsigned int i = 0, n;
+ 	u32 in[2];
+ 	int ret;
+ 
+@@ -584,7 +584,6 @@ static int bflb_gpadc_add_diff_channels(struct device *dev,
+ 		return -ENOMEM;
+ 	memcpy(chans, bflb_gpadc_channels, sizeof(bflb_gpadc_channels));
+ 
+-	chan = &chans[nfixed];
+ 	device_for_each_child_node_scoped(dev, child) {
+ 		ret = fwnode_property_read_u32_array(child, "diff-channels",
+ 						     in, ARRAY_SIZE(in));
+@@ -597,7 +596,7 @@ static int bflb_gpadc_add_diff_channels(struct device *dev,
+ 					     "%pfwP: bad inputs %u-%u\n",
+ 					     child, in[0], in[1]);
+ 
+-		*chan = (struct iio_chan_spec) {
++		chans[nfixed + i] = (struct iio_chan_spec) {
+ 			.type = IIO_VOLTAGE,
+ 			.indexed = 1,
+ 			.differential = 1,
+@@ -609,7 +608,7 @@ static int bflb_gpadc_add_diff_channels(struct device *dev,
+ 				BIT(IIO_CHAN_INFO_SAMP_FREQ),
+ 			.info_mask_shared_by_all_available =
+ 				BIT(IIO_CHAN_INFO_SAMP_FREQ),
+-			.scan_index = GPADC_SCAN_INDEX_DIFF + (chan - &chans[nfixed]),
++			.scan_index = GPADC_SCAN_INDEX_DIFF + i,
+ 			.scan_type = {
+ 				.sign = 's',
+ 				.realbits = 16,
+@@ -617,7 +616,7 @@ static int bflb_gpadc_add_diff_channels(struct device *dev,
+ 				.endianness = IIO_LE,
+ 			},
+ 		};
+-		chan++;
++		i++;
+ 	}
+ 
+ 	indio_dev->channels = chans;
+-- 
+2.43.0
+

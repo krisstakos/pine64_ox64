@@ -1,0 +1,73 @@
+From 9cdc397c0383196369343c945ea2d3a79156594b Mon Sep 17 00:00:00 2001
+From: ox64-dev <ox64-dev@example.invalid>
+Date: Sun, 29 Nov 2026 15:27:40 +0000
+Subject: [PATCH 26/30] fixup! dt-bindings: iio: adc: add Bouffalo Lab BL808
+ GPADC
+
+Add channel@N children for differential input pairs.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../bindings/iio/adc/bflb,bl808-gpadc.yaml    | 35 +++++++++++++++++++
+ 1 file changed, 35 insertions(+)
+
+diff --git a/Documentation/devicetree/bindings/iio/adc/bflb,bl808-gpadc.yaml b/Documentation/devicetree/bindings/iio/adc/bflb,bl808-gpadc.yaml
+index 791525fcca09..3104d4ad2539 100644
+--- a/Documentation/devicetree/bindings/iio/adc/bflb,bl808-gpadc.yaml
++++ b/Documentation/devicetree/bindings/iio/adc/bflb,bl808-gpadc.yaml
+@@ -58,12 +58,40 @@ properties:
+   dma-names:
+     const: rx
+ 
++  "#address-cells":
++    const: 1
++
++  "#size-cells":
++    const: 0
++
+   "#io-channel-cells":
+     const: 1
+     description:
+       The hardware channel number - 0 to 11 for the external inputs, 14 for
+       the internal temperature sensor, 18 for the battery (VBAT/2) input.
+ 
++patternProperties:
++  "^channel@[0-9a-b]$":
++    $ref: adc.yaml
++    type: object
++    description:
++      A differential input pair. The external inputs 0 to 11 are always
++      available single-ended; each node adds one differential channel.
++
++    properties:
++      reg:
++        maximum: 11
++
++      diff-channels:
++        items:
++          maximum: 11
++
++    required:
++      - reg
++      - diff-channels
++
++    unevaluatedProperties: false
++
+ required:
+   - compatible
+   - reg
+@@ -85,4 +113,11 @@ examples:
+         dmas = <&dma0 22>;
+         dma-names = "rx";
+         #io-channel-cells = <1>;
++        #address-cells = <1>;
++        #size-cells = <0>;
++
++        channel@0 {
++            reg = <0>;
++            diff-channels = <3 9>;
++        };
+     };
+-- 
+2.43.0
+
