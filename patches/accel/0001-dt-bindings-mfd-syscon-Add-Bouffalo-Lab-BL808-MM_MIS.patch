@@ -1,0 +1,31 @@
+From 9801d7b9f902a755dacf68eb6c1e9529e0c2d727 Mon Sep 17 00:00:00 2001
+From: ox64-dev <ox64-dev@example.invalid>
+Date: Sun, 29 Nov 2026 22:06:02 +0000
+Subject: [PATCH 1/5] dt-bindings: mfd: syscon: Add Bouffalo Lab BL808 MM_MISC
+
+The MM_MISC register block of the Bouffalo Lab BL808 holds miscellaneous
+controls of the multimedia (D0) subsystem, among them VRAM_CTRL, which
+decides whether the SRAM blocks of the multimedia peripherals (such as
+the NPU working memory) belong to their peripheral or are mapped into
+the D0 CPU's RAM window. Document it as a syscon.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ Documentation/devicetree/bindings/mfd/syscon.yaml | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/Documentation/devicetree/bindings/mfd/syscon.yaml b/Documentation/devicetree/bindings/mfd/syscon.yaml
+index 4f0dafe29abc..9f3cdb9f023a 100644
+--- a/Documentation/devicetree/bindings/mfd/syscon.yaml
++++ b/Documentation/devicetree/bindings/mfd/syscon.yaml
+@@ -53,6 +53,7 @@ properties:
+               - atmel,sama5d4-sfrbu
+               - axis,artpec6-syscon
+               - bflb,bl808-mm-glb
++              - bflb,bl808-mm-misc
+               - brcm,cru-clkset
+               - brcm,sr-cdru
+               - brcm,sr-mhb
+-- 
+2.43.0
+

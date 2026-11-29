@@ -1,0 +1,59 @@
+From bf71c1a835be6f1bc57e08de5f3bacfd7bf9c2ef Mon Sep 17 00:00:00 2001
+From: ox64-dev <ox64-dev@example.invalid>
+Date: Sun, 29 Nov 2026 22:06:03 +0000
+Subject: [PATCH 2/5] fixup! dt-bindings: npu: Add Bouffalo Lab BL808 BLAI-100
+ NPU
+
+Add the required bflb,mm-misc phandle: the NPU working SRAM can be
+handed to the CPU through MM_MISC VRAM_CTRL, and the driver has to take
+it back. (Squash; also mention MM_MISC in the commit message.)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../devicetree/bindings/npu/bflb,bl808-npu.yaml     | 13 ++++++++++++-
+ 1 file changed, 12 insertions(+), 1 deletion(-)
+
+diff --git a/Documentation/devicetree/bindings/npu/bflb,bl808-npu.yaml b/Documentation/devicetree/bindings/npu/bflb,bl808-npu.yaml
+index 049e92416390..a90a5c2ab49e 100644
+--- a/Documentation/devicetree/bindings/npu/bflb,bl808-npu.yaml
++++ b/Documentation/devicetree/bindings/npu/bflb,bl808-npu.yaml
+@@ -14,7 +14,9 @@ description: |
+   multimedia subsystem. It fetches an instruction stream, weights, biases
+   and image data from memory through its own AXI master, and raises an
+   interrupt when a task ends. Its clock and reset are controlled through
+-  the multimedia GLB (MM_GLB) block.
++  the multimedia GLB (MM_GLB) block. Its working SRAM can be handed to the
++  CPU instead, which is controlled through the multimedia MISC (MM_MISC)
++  block.
+ 
+ properties:
+   compatible:
+@@ -32,11 +34,19 @@ properties:
+       Phandle to the MM_GLB syscon, which holds the NPU ("CNN") clock
+       divider and software reset.
+ 
++  bflb,mm-misc:
++    $ref: /schemas/types.yaml#/definitions/phandle
++    description:
++      Phandle to the MM_MISC syscon, whose VRAM_CTRL register decides
++      whether the NPU working SRAM belongs to the NPU or is mapped into the
++      D0 CPU's RAM window at 0x3ef80000.
++
+ required:
+   - compatible
+   - reg
+   - interrupts
+   - bflb,mm-glb
++  - bflb,mm-misc
+ 
+ additionalProperties: false
+ 
+@@ -49,4 +59,5 @@ examples:
+         reg = <0x30024000 0x200>;
+         interrupts = <55 IRQ_TYPE_LEVEL_HIGH>;
+         bflb,mm-glb = <&mm_glb>;
++        bflb,mm-misc = <&mm_misc>;
+     };
+-- 
+2.43.0
+

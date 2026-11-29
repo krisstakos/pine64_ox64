@@ -479,6 +479,38 @@ Board-tested 2026-11-29 (module + DTB on integration #21).
   analog function through the ADC node (`adc_pins`).
 - Raw check without the driver: `scripts/board/dac-devmem.sh`.
 
+## NPU (accel driver)
+
+`ox64/accel-bflb` (patches in [patches/accel/](patches/accel/)) adds a DRM
+accel driver for the BLAI-100 NPU, `drivers/accel/blai`, which replaces the
+`bflb-npu` debugfs bring-up driver. Board-tested 2026-11-30: layers 0, 2, 6
+and 7 of yoloface are bit-exact against the numpy model in
+`scripts/npu/npu-layer-test.py`, 80 jobs in a row, about 1 ms per job.
+
+- Needs OpenSBI out of the D0 RAM window (env/opensbi-move, OpenSBI at
+  PSRAM 0x53800000). At probe the driver takes the NPU SRAM back
+  (MM_MISC VRAM_CTRL blai_rel, 0xD7D6 -> 0x5756) and refuses with -EBUSY
+  if any part of 0x3ef80000..0x3effffff is System RAM or reserved memory.
+  It gives the SRAM back on remove.
+- DT: a `bflb,bl808-mm-misc` syscon at 0x30000000 plus `bflb,mm-misc` on the
+  npu node (both in bl808.dtsi).
+- uAPI (`include/uapi/drm/blai_accel.h`): BO_CREATE, BO_MMAP_OFFSET,
+  BO_WAIT and SUBMIT. One job is one segment, from START or RESUME to the
+  next halt. RESUME is accepted only right after a halt of the same file
+  with the same buffers. SUBMIT needs CAP_SYS_RAWIO, because there is no
+  IOMMU and the instruction stream is not validated.
+- BOs are cached (`dma_alloc_noncoherent`), and the driver does the cache
+  maintenance. They are physically contiguous with no CMA, so keep them
+  small: 2 MiB allocations already fail on a fragmented 64 MiB board.
+- Hardware facts found on the way: after a halt the NPU ignores START (no
+  interrupt) until it is reset, so START jobs reset it first. INT_STS is
+  bit 9 of INT_CFG, and INT_CFG also holds RELU_N, so command writes keep
+  RELU_N.
+- Board test: `scripts/npu/npu-accel-run.c` (env/npu-tools) runs a job dir
+  made by `npu-layer-test.py prep`; then `npu-layer-test.py check DIR`.
+- Not done: running a whole model (the blai runtime port still uses the
+  debugfs driver), activation-table use, instruction-stream validation.
+
 ## Clock consumers
 
 Since 2026-11-28 every enabled peripheral takes its clock from the clock driver;
