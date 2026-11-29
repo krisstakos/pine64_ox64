@@ -76,7 +76,7 @@ messages. The topics own disjoint files, so they merge without conflicts.
 | `ox64/reboot-bflb` | **new:** `syscon-reboot` node (GLB_SWRST_CFG2 power-on reset), on top of dma-bflb for the GLB syscon node. Needs the firmware-m0-loader fix. See [Reboot](#reboot) | written here; board-tested 2026-11-28 (`reboot` comes back, 4/4) |
 | `ox64/clk-consumers` | **new:** clk-bflb + spi/i2c/pwm/usb merged, then one DT commit: D0 UART/I2C/SPI take MM_GLB clocks (placeholders dropped), uart1 takes the new GLB MCU UART clock, PWM gets its bus gate, GLB clocks get `bflb,pds`. Driver side on clk-bflb (MCU system clock tree, MCU UART clock, as `fixup!` commits) and pwm-bflb (optional `bus` clock). See [Clock consumers](#clock-consumers) | **board-tested 2026-11-28** on integration 9ce62728dded: all tests pass |
 | `ox64/wdt-bflb` | **new:** watchdog driver for the MCU timer block (`bflb_wdt`, 1..511 s, reports a watchdog reset as `WDIOF_CARDRESET`) + binding + DTS (f32k fixed clock, timer gate as bus clock), on top of clk-bflb. Needs the firmware-m0-loader fix below. See [Watchdog](#watchdog) | **board-tested 2026-11-28**: feeds, stops on magic close, resets the chip and comes back |
-| `ox64/adc-bflb` | **new:** IIO driver for the GPADC (12 external channels + battery, 16-bit, efuse gain trim, chip temperature, DMA buffered capture at 2.4-9.8 k words/s) + binding + DTS (enabled on Ox64 pins 29/34), on top of clk-bflb. See [ADC](#adc) | **board-tested 2026-11-29**: both header channels read 0 V / 3.3 V correctly, vbat 3.175 V |
+| `ox64/adc-bflb` | **new:** IIO driver for the GPADC (12 external channels + battery, 16-bit, efuse gain trim, chip temperature + thermal zone, DMA buffered capture at 2.4-9.8 k words/s) + binding + DTS (enabled on Ox64 pins 29/34), on top of clk-bflb. See [ADC](#adc) | **board-tested 2026-11-29**: both header channels read 0 V / 3.3 V correctly, vbat 3.175 V |
 | `ox64/integration` | `origin/master` + merge of all `ox64/*` | builds clean, 0 warnings; **boot-tested 2026-11-28** (d8913c37a9a4): same drivers bind as on the test kernel plus the clock controllers; SD, Wi-Fi (STA), hwrng, I2C bus scan, PWM sysfs and `reboot` work. Only SDH and DMA0 take clocks from the clock driver so far; the other drivers still use fixed DT clocks, and the MCU bus gates report rate 0 (bus clock not modelled) |
 | `ox64-ref/openbouffalo-v6.5` | the untouched stack on v6.5 | known-good reference |
 
@@ -405,8 +405,23 @@ for the BL808 GPADC, based on the bl_mcu_sdk `bflb_adc.c` sequence.
     was seen once at the end of a 30 s capture early on; it did not come
     back in five later long runs, 150 enable/disable cycles or the overrun
     tests, and the cause is unknown (no oops, watchdog inactive).
+- Thermal zone (patches 0020-0022): `generic-adc-thermal` sensor node
+  `chip_temp` (`io-channels = <&adc 14>`, in bl808.dtsi, enabled on Ox64)
+  and zone `chip-thermal`, polled every 5 s, one critical trip at 110 °C
+  (orderly shutdown; there is no cooling device, no cpufreq). Read it at
+  `/sys/class/thermal/thermal_zone0/temp` or hwmon `chip_thermal`
+  `temp1_input`. Config: THERMAL, THERMAL_OF, THERMAL_HWMON,
+  GENERIC_ADC_THERMAL (in scripts/kernel-ox64.config).
+  - The ADC's `io-channels` cell is the hardware channel number (0-11,
+    14 temp, 18 vbat), translated by the driver's `fwnode_xlate`, not the
+    channel array index.
+  - While a buffered capture runs the temperature returns -EAGAIN (the
+    zone reads ENODATA): the thermal core then retries every 250 ms
+    instead of backing off and disabling the zone after about 2 minutes of
+    errors. Tested with a 150 s capture: zone still enabled afterwards, no
+    "Temperature check failed".
 - Not done: interrupts (GPADC IRQ is M0 IRQ 25), an overrun counter,
-  differential mode, a thermal zone for the temperature.
+  differential mode.
 
 ## Clock consumers
 
