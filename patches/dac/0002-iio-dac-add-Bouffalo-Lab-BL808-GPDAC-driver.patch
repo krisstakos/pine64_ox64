@@ -1,0 +1,372 @@
+From 2a2914096339f7be7d4ef20ddd2faf015779a1ab Mon Sep 17 00:00:00 2001
+From: ox64-dev <ox64-dev@example.invalid>
+Date: Sun, 29 Nov 2026 14:26:09 +0000
+Subject: [PATCH 2/3] iio: dac: add Bouffalo Lab BL808 GPDAC driver
+
+Add a driver for the two-channel 10-bit general purpose DAC of the
+BL808. The output codes are written straight to the GLB code registers,
+so each write of out_voltageN_raw sets the output level. The DMA FIFO
+path of the GPIP front end is not used.
+
+With the internal reference the output spans 0.2 V to 1.8 V, so the
+channels report scale 1.5625 mV and offset 128 codes. This was measured
+on an Ox64 through the ADC input on the same pad: 213 mV at code 0,
+1816 mV at code 1023, within 1 mV of a straight line.
+
+Both outputs start powered down. Writing 0 to out_voltageN_powerdown
+turns the channel and its pad driver on.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/iio/dac/Kconfig      |  13 ++
+ drivers/iio/dac/Makefile     |   1 +
+ drivers/iio/dac/bflb-gpdac.c | 301 +++++++++++++++++++++++++++++++++++
+ 3 files changed, 315 insertions(+)
+ create mode 100644 drivers/iio/dac/bflb-gpdac.c
+
+diff --git a/drivers/iio/dac/Kconfig b/drivers/iio/dac/Kconfig
+index e373885e7c7a..eeac40891094 100644
+--- a/drivers/iio/dac/Kconfig
++++ b/drivers/iio/dac/Kconfig
+@@ -436,6 +436,19 @@ config BD79703
+ 	  Say yes here to build support for ROHM Semiconductor BD79703 Digital
+ 	  to Analog Converter (DAC).
+ 
++config BFLB_GPDAC
++	tristate "Bouffalo Lab BL808 GPDAC driver"
++	depends on ARCH_BOUFFALOLAB || COMPILE_TEST
++	depends on HAS_IOMEM
++	select MFD_SYSCON
++	select REGMAP_MMIO
++	help
++	  Say yes here to build support for the two-channel 10-bit general
++	  purpose DAC of the Bouffalo Lab BL808 SoC.
++
++	  To compile this driver as a module, choose M here: the module
++	  will be called bflb-gpdac.
++
+ config CIO_DAC
+ 	tristate "Measurement Computing CIO-DAC IIO driver"
+ 	depends on X86 && (ISA_BUS || PC104)
+diff --git a/drivers/iio/dac/Makefile b/drivers/iio/dac/Makefile
+index 2cd0fe23db9e..8321bad4446e 100644
+--- a/drivers/iio/dac/Makefile
++++ b/drivers/iio/dac/Makefile
+@@ -40,6 +40,7 @@ obj-$(CONFIG_AD8801) += ad8801.o
+ obj-$(CONFIG_AD9739A) += ad9739a.o
+ obj-$(CONFIG_ADI_AXI_DAC) += adi-axi-dac.o
+ obj-$(CONFIG_BD79703) += rohm-bd79703.o
++obj-$(CONFIG_BFLB_GPDAC) += bflb-gpdac.o
+ obj-$(CONFIG_CIO_DAC) += cio-dac.o
+ obj-$(CONFIG_DPOT_DAC) += dpot-dac.o
+ obj-$(CONFIG_DS4424) += ds4424.o
+diff --git a/drivers/iio/dac/bflb-gpdac.c b/drivers/iio/dac/bflb-gpdac.c
+new file mode 100644
+index 000000000000..c691bc6a34a6
+--- /dev/null
++++ b/drivers/iio/dac/bflb-gpdac.c
+@@ -0,0 +1,301 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Bouffalo Lab BL808 general purpose DAC (GPDAC).
++ *
++ * Two 10-bit voltage outputs, A on GPIO11 and B on GPIO4. The analog
++ * control and the output codes live in the GLB system controller, which
++ * this driver reaches through the bflb,glb syscon. The GPIP block holds
++ * the digital front end: an enable, a sample clock divider and the
++ * selection between the GLB code registers and the DMA FIFO as the data
++ * source. This driver uses the GLB code registers only, so each write of
++ * out_voltageN_raw sets the output level directly.
++ *
++ * With the internal reference the output spans 0.2 V to 1.8 V:
++ * V = (code + 128) * 1600 / 1024 mV, measured on an Ox64 through the ADC
++ * input on the same pad (213 mV at code 0, 1816 mV at code 1023).
++ *
++ * Both outputs start powered down; writing 0 to out_voltageN_powerdown
++ * turns the channel and its pad driver on.
++ */
++
++#include <linux/bitfield.h>
++#include <linux/bits.h>
++#include <linux/clk.h>
++#include <linux/delay.h>
++#include <linux/io.h>
++#include <linux/iio/iio.h>
++#include <linux/kstrtox.h>
++#include <linux/mfd/syscon.h>
++#include <linux/mod_devicetable.h>
++#include <linux/module.h>
++#include <linux/platform_device.h>
++#include <linux/regmap.h>
++
++/* GLB registers */
++#define GLB_GPDAC_CTRL		0x120
++#define  GPDAC_A_RSTN		BIT(0)
++#define  GPDAC_B_RSTN		BIT(1)
++#define  GPDAC_REF_SEL		BIT(8)	/* 0: internal reference */
++#define GLB_GPDAC_ACTRL		0x124
++#define GLB_GPDAC_BCTRL		0x128
++#define  GPDAC_EN		BIT(0)
++#define  GPDAC_IO_EN		BIT(1)
++#define GLB_GPDAC_DATA		0x12c
++#define  GPDAC_B_DATA		GENMASK(9, 0)
++#define  GPDAC_A_DATA		GENMASK(25, 16)
++
++/* GPIP registers, relative to gpdac_config */
++#define GPIP_GPDAC_CONFIG	0x00
++#define  GPIP_GPDAC_EN		BIT(0)
++#define  GPIP_GPDAC_MODE	GENMASK(10, 8)
++#define  GPIP_GPDAC_CH_A_SEL	GENMASK(19, 16)
++#define  GPIP_GPDAC_CH_B_SEL	GENMASK(23, 20)
++#define GPIP_GPDAC_DMA_CONFIG	0x04
++#define  GPIP_GPDAC_DMA_TX_EN	BIT(0)
++
++#define GPDAC_BITS		10
++/* 0.2 V .. 1.8 V: 1600 mV / 2^10 per code, 200 mV = 128 codes of offset */
++#define GPDAC_SPAN_MV		1600
++#define GPDAC_OFFSET_CODES	128
++
++struct bflb_gpdac {
++	struct regmap *glb;
++	void __iomem *gpip;
++};
++
++static unsigned int bflb_gpdac_ctrl_reg(unsigned int ch)
++{
++	return ch ? GLB_GPDAC_BCTRL : GLB_GPDAC_ACTRL;
++}
++
++static u32 bflb_gpdac_data_mask(unsigned int ch)
++{
++	return ch ? GPDAC_B_DATA : GPDAC_A_DATA;
++}
++
++static int bflb_gpdac_read_raw(struct iio_dev *indio_dev,
++			       struct iio_chan_spec const *chan,
++			       int *val, int *val2, long mask)
++{
++	struct bflb_gpdac *dac = iio_priv(indio_dev);
++	u32 mask_bits = bflb_gpdac_data_mask(chan->channel);
++	unsigned int reg;
++	int ret;
++
++	switch (mask) {
++	case IIO_CHAN_INFO_RAW:
++		ret = regmap_read(dac->glb, GLB_GPDAC_DATA, &reg);
++		if (ret)
++			return ret;
++		*val = field_get(mask_bits, reg);
++		return IIO_VAL_INT;
++	case IIO_CHAN_INFO_SCALE:
++		*val = GPDAC_SPAN_MV;
++		*val2 = GPDAC_BITS;
++		return IIO_VAL_FRACTIONAL_LOG2;
++	case IIO_CHAN_INFO_OFFSET:
++		*val = GPDAC_OFFSET_CODES;
++		return IIO_VAL_INT;
++	default:
++		return -EINVAL;
++	}
++}
++
++static int bflb_gpdac_write_raw(struct iio_dev *indio_dev,
++				struct iio_chan_spec const *chan,
++				int val, int val2, long mask)
++{
++	struct bflb_gpdac *dac = iio_priv(indio_dev);
++	u32 mask_bits = bflb_gpdac_data_mask(chan->channel);
++
++	switch (mask) {
++	case IIO_CHAN_INFO_RAW:
++		if (val < 0 || val >= BIT(GPDAC_BITS) || val2)
++			return -EINVAL;
++		return regmap_update_bits(dac->glb, GLB_GPDAC_DATA, mask_bits,
++					  field_prep(mask_bits, val));
++	default:
++		return -EINVAL;
++	}
++}
++
++static ssize_t bflb_gpdac_read_powerdown(struct iio_dev *indio_dev,
++					 uintptr_t private,
++					 const struct iio_chan_spec *chan,
++					 char *buf)
++{
++	struct bflb_gpdac *dac = iio_priv(indio_dev);
++	unsigned int reg;
++	int ret;
++
++	ret = regmap_read(dac->glb, bflb_gpdac_ctrl_reg(chan->channel), &reg);
++	if (ret)
++		return ret;
++
++	return sysfs_emit(buf, "%d\n", !(reg & GPDAC_EN));
++}
++
++static ssize_t bflb_gpdac_write_powerdown(struct iio_dev *indio_dev,
++					  uintptr_t private,
++					  const struct iio_chan_spec *chan,
++					  const char *buf, size_t len)
++{
++	struct bflb_gpdac *dac = iio_priv(indio_dev);
++	bool pwrdn;
++	int ret;
++
++	ret = kstrtobool(buf, &pwrdn);
++	if (ret)
++		return ret;
++
++	ret = regmap_assign_bits(dac->glb, bflb_gpdac_ctrl_reg(chan->channel),
++				 GPDAC_EN | GPDAC_IO_EN, !pwrdn);
++
++	return ret ?: len;
++}
++
++static const struct iio_chan_spec_ext_info bflb_gpdac_ext_info[] = {
++	{
++		.name = "powerdown",
++		.read = bflb_gpdac_read_powerdown,
++		.write = bflb_gpdac_write_powerdown,
++		.shared = IIO_SEPARATE,
++	},
++	{ }
++};
++
++#define BFLB_GPDAC_CHANNEL(_ch) {				\
++	.type = IIO_VOLTAGE,					\
++	.indexed = 1,						\
++	.output = 1,						\
++	.channel = (_ch),					\
++	.info_mask_separate = BIT(IIO_CHAN_INFO_RAW),		\
++	.info_mask_shared_by_type = BIT(IIO_CHAN_INFO_SCALE) |	\
++				    BIT(IIO_CHAN_INFO_OFFSET),	\
++	.ext_info = bflb_gpdac_ext_info,			\
++}
++
++static const struct iio_chan_spec bflb_gpdac_channels[] = {
++	BFLB_GPDAC_CHANNEL(0),	/* A, GPIO11 */
++	BFLB_GPDAC_CHANNEL(1),	/* B, GPIO4 */
++};
++
++static const struct iio_info bflb_gpdac_info = {
++	.read_raw = bflb_gpdac_read_raw,
++	.write_raw = bflb_gpdac_write_raw,
++};
++
++static int bflb_gpdac_hw_init(struct bflb_gpdac *dac)
++{
++	u32 cfg;
++	int ret;
++
++	/* outputs off and at code 0 before the analog part leaves reset */
++	ret = regmap_clear_bits(dac->glb, GLB_GPDAC_ACTRL,
++				GPDAC_EN | GPDAC_IO_EN);
++	if (ret)
++		return ret;
++	ret = regmap_clear_bits(dac->glb, GLB_GPDAC_BCTRL,
++				GPDAC_EN | GPDAC_IO_EN);
++	if (ret)
++		return ret;
++	ret = regmap_clear_bits(dac->glb, GLB_GPDAC_DATA,
++				GPDAC_A_DATA | GPDAC_B_DATA);
++	if (ret)
++		return ret;
++
++	ret = regmap_clear_bits(dac->glb, GLB_GPDAC_CTRL,
++				GPDAC_A_RSTN | GPDAC_B_RSTN);
++	if (ret)
++		return ret;
++	udelay(1);
++	ret = regmap_update_bits(dac->glb, GLB_GPDAC_CTRL,
++				 GPDAC_A_RSTN | GPDAC_B_RSTN | GPDAC_REF_SEL,
++				 GPDAC_A_RSTN | GPDAC_B_RSTN);
++	if (ret)
++		return ret;
++
++	/*
++	 * Data from the GLB code registers (channel select 0), no DMA. The
++	 * upper bits of the config register are undocumented (reset 0xd in
++	 * [27:24]), so only the documented fields are changed.
++	 */
++	writel(0, dac->gpip + GPIP_GPDAC_DMA_CONFIG);
++	cfg = readl(dac->gpip + GPIP_GPDAC_CONFIG);
++	cfg &= ~(GPIP_GPDAC_CH_A_SEL | GPIP_GPDAC_CH_B_SEL);
++	writel(cfg | GPIP_GPDAC_EN, dac->gpip + GPIP_GPDAC_CONFIG);
++
++	return 0;
++}
++
++static void bflb_gpdac_disable(void *data)
++{
++	struct bflb_gpdac *dac = data;
++
++	regmap_clear_bits(dac->glb, GLB_GPDAC_ACTRL, GPDAC_EN | GPDAC_IO_EN);
++	regmap_clear_bits(dac->glb, GLB_GPDAC_BCTRL, GPDAC_EN | GPDAC_IO_EN);
++	writel(readl(dac->gpip + GPIP_GPDAC_CONFIG) & ~GPIP_GPDAC_EN,
++	       dac->gpip + GPIP_GPDAC_CONFIG);
++}
++
++static int bflb_gpdac_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct iio_dev *indio_dev;
++	struct bflb_gpdac *dac;
++	struct clk *clk;
++	int ret;
++
++	indio_dev = devm_iio_device_alloc(dev, sizeof(*dac));
++	if (!indio_dev)
++		return -ENOMEM;
++	dac = iio_priv(indio_dev);
++
++	dac->glb = syscon_regmap_lookup_by_phandle(dev->of_node, "bflb,glb");
++	if (IS_ERR(dac->glb))
++		return dev_err_probe(dev, PTR_ERR(dac->glb),
++				     "failed to get the GLB syscon\n");
++
++	dac->gpip = devm_platform_ioremap_resource(pdev, 0);
++	if (IS_ERR(dac->gpip))
++		return PTR_ERR(dac->gpip);
++
++	clk = devm_clk_get_optional_enabled(dev, NULL);
++	if (IS_ERR(clk))
++		return dev_err_probe(dev, PTR_ERR(clk),
++				     "failed to get bus clock\n");
++
++	ret = bflb_gpdac_hw_init(dac);
++	if (ret)
++		return ret;
++
++	ret = devm_add_action_or_reset(dev, bflb_gpdac_disable, dac);
++	if (ret)
++		return ret;
++
++	indio_dev->name = "bl808-gpdac";
++	indio_dev->info = &bflb_gpdac_info;
++	indio_dev->modes = INDIO_DIRECT_MODE;
++	indio_dev->channels = bflb_gpdac_channels;
++	indio_dev->num_channels = ARRAY_SIZE(bflb_gpdac_channels);
++
++	return devm_iio_device_register(dev, indio_dev);
++}
++
++static const struct of_device_id bflb_gpdac_of_match[] = {
++	{ .compatible = "bflb,bl808-gpdac" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, bflb_gpdac_of_match);
++
++static struct platform_driver bflb_gpdac_driver = {
++	.probe = bflb_gpdac_probe,
++	.driver = {
++		.name = "bflb-gpdac",
++		.of_match_table = bflb_gpdac_of_match,
++	},
++};
++module_platform_driver(bflb_gpdac_driver);
++
++MODULE_DESCRIPTION("Bouffalo Lab BL808 GPDAC driver");
++MODULE_LICENSE("GPL");
+-- 
+2.43.0
+

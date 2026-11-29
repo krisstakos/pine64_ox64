@@ -1,0 +1,57 @@
+From f169b00aff66648d5c509505765a3c3f2da9c3b5 Mon Sep 17 00:00:00 2001
+From: ox64-dev <ox64-dev@example.invalid>
+Date: Sun, 29 Nov 2026 14:26:09 +0000
+Subject: [PATCH 3/3] riscv: dts: bouffalolab: add the BL808 GPDAC, enable it
+ on Ox64
+
+Channel A drives Ox64 header pin 29 (GPIO11, shared with ADC3). Channel B
+(GPIO4) is not on the header.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ arch/riscv/boot/dts/bouffalolab/bl808-pine64-ox64.dts | 8 ++++++++
+ arch/riscv/boot/dts/bouffalolab/bl808.dtsi            | 9 +++++++++
+ 2 files changed, 17 insertions(+)
+
+diff --git a/arch/riscv/boot/dts/bouffalolab/bl808-pine64-ox64.dts b/arch/riscv/boot/dts/bouffalolab/bl808-pine64-ox64.dts
+index c22760b884d2..1832eb21bcd3 100644
+--- a/arch/riscv/boot/dts/bouffalolab/bl808-pine64-ox64.dts
++++ b/arch/riscv/boot/dts/bouffalolab/bl808-pine64-ox64.dts
+@@ -58,6 +58,14 @@ &seceng {
+ 	status = "okay";
+ };
+ 
++/*
++ * DAC channel A drives header pin 29 (GPIO11, also ADC3); the pad has to
++ * be in its analog function. Channel B (GPIO4) is not on the header.
++ */
++&dac {
++	status = "okay";
++};
++
+ &uart0 {
+ 	status = "okay";
+ };
+diff --git a/arch/riscv/boot/dts/bouffalolab/bl808.dtsi b/arch/riscv/boot/dts/bouffalolab/bl808.dtsi
+index 544b99bb4f46..9bc6abac749a 100644
+--- a/arch/riscv/boot/dts/bouffalolab/bl808.dtsi
++++ b/arch/riscv/boot/dts/bouffalolab/bl808.dtsi
+@@ -181,6 +181,15 @@ clint: timer@e4000000 {
+ 					      <&cpu0_intc 7>;
+ 		};
+ 
++		dac: dac@20002040 {
++			compatible = "bflb,bl808-gpdac";
++			reg = <0x20002040 0x10>;
++			clocks = <&glb_clk BL808_GLB_GATE_GPIP>;
++			bflb,glb = <&glb>;
++			#io-channel-cells = <1>;
++			status = "disabled";
++		};
++
+ 		cci: clock-controller@20008000 {
+ 			compatible = "bflb,bl808-cci";
+ 			reg = <0x20008000 0x1000>;
+-- 
+2.43.0
+

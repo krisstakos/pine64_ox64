@@ -447,6 +447,38 @@ for the BL808 GPADC, based on the bl_mcu_sdk `bflb_adc.c` sequence.
 - Not done: the GPADC's other interrupt sources (ready, underrun, AON
   saturation) are unused; PGA gain and the 12/14-bit modes are fixed.
 
+## DAC
+
+`ox64/dac-bflb` (patches in [patches/dac/](patches/dac/)) adds an IIO driver
+for the BL808 GPDAC, based on the bl_mcu_sdk `bflb_dac.c` sequence.
+Board-tested 2026-11-29 (module + DTB on integration #21).
+
+- Two 10-bit outputs: channel A on GPIO11 = Ox64 header pin 29 (the same pad
+  as ADC3), channel B on GPIO4 (not on the header).
+- Usage: `echo 512 > out_voltage0_raw; echo 0 > out_voltage0_powerdown`
+  under `/sys/bus/iio/devices/iio:deviceN` (name `bl808-gpdac`). Both
+  outputs start powered down. mV = (raw + `out_voltage_offset`) x
+  `out_voltage_scale` = (raw + 128) x 1.5625, so the range is 0.2..1.8 V.
+- Measured through ADC3 on the same pad (`scripts/board/dac-selftest.py`):
+  213 mV at code 0, 1816 mV at code 1023, 1.565 mV/code, within 1 mV of a
+  straight line. That is about 13 mV above nominal. The pad floats around
+  0.4 V when powered down.
+- Registers: analog control and codes in GLB 0x20000120-0x2000012C
+  (CTRL: A/B analog reset bits 0/1, REF_SEL bit 8; ACTRL/BCTRL: EN bit 0,
+  IO_EN bit 1, RNG [19:18] reset 3; DATA: B [9:0], A [25:16]), reached
+  through the `glb` syscon. The digital front end is in GPIP 0x20002040
+  (CONFIG: EN bit 0, clock divider [10:8], source select A [19:16] /
+  B [23:20], where 0 means the GLB code register; DMA_CONFIG 0x44).
+  Bits [27:24] of the GPIP config are undocumented and reset to 0xD, so
+  the driver only changes the documented fields.
+- Clock: `gate_gpip` (CGEN_CFG1 bit 2), optional. The GPIP sample clock is
+  the "DIG 512K" clock (GLB 0x250), which the M0 boot code enables. It is
+  not modelled. Register-mode output works with the boot setup
+  (GLB 0x250 = 0x134E13E8).
+- Pad: the DAC node has no pinctrl. On Ox64, pin 29 is already in the
+  analog function through the ADC node (`adc_pins`).
+- Raw check without the driver: `scripts/board/dac-devmem.sh`.
+
 ## Clock consumers
 
 Since 2026-11-28 every enabled peripheral takes its clock from the clock driver;
