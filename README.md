@@ -76,6 +76,7 @@ messages. The topics own disjoint files, so they merge without conflicts.
 | `ox64/reboot-bflb` | **new:** `syscon-reboot` node (GLB_SWRST_CFG2 power-on reset), on top of dma-bflb for the GLB syscon node. Needs the firmware-m0-loader fix. See [Reboot](#reboot) | written here; board-tested 2026-11-28 (`reboot` comes back, 4/4) |
 | `ox64/clk-consumers` | **new:** clk-bflb + spi/i2c/pwm/usb merged, then one DT commit: D0 UART/I2C/SPI take MM_GLB clocks (placeholders dropped), uart1 takes the new GLB MCU UART clock, PWM gets its bus gate, GLB clocks get `bflb,pds`. Driver side on clk-bflb (MCU system clock tree, MCU UART clock, as `fixup!` commits) and pwm-bflb (optional `bus` clock). See [Clock consumers](#clock-consumers) | **board-tested 2026-11-28** on integration 9ce62728dded: all tests pass |
 | `ox64/wdt-bflb` | **new:** watchdog driver for the MCU timer block (`bflb_wdt`, 1..511 s, reports a watchdog reset as `WDIOF_CARDRESET`) + binding + DTS (f32k fixed clock, timer gate as bus clock), on top of clk-bflb. Needs the firmware-m0-loader fix below. See [Watchdog](#watchdog) | **board-tested 2026-11-28**: feeds, stops on magic close, resets the chip and comes back |
+| `ox64/adc-bflb` | **new:** IIO driver for the GPADC (12 external channels + battery, polled, 16-bit, efuse gain trim) + binding + DTS (enabled on Ox64 pins 29/34), on top of clk-bflb. See [ADC](#adc) | **board-tested 2026-11-29**: both header channels read 0 V / 3.3 V correctly, vbat 3.175 V |
 | `ox64/integration` | `origin/master` + merge of all `ox64/*` | builds clean, 0 warnings; **boot-tested 2026-11-28** (d8913c37a9a4): same drivers bind as on the test kernel plus the clock controllers; SD, Wi-Fi (STA), hwrng, I2C bus scan, PWM sysfs and `reboot` work. Only SDH and DMA0 take clocks from the clock driver so far; the other drivers still use fixed DT clocks, and the MCU bus gates report rate 0 (bus clock not modelled) |
 | `ox64-ref/openbouffalo-v6.5` | the untouched stack on v6.5 | known-good reference |
 
@@ -334,6 +335,31 @@ firmware-m0-loader fix as `0009`). Facts checked on the board:
   already uses as clocksource and clockevent (`riscv-timer`), so the two
   MCU general timers have no job. Their IRQs go through the M0 interrupt
   controller, and the numbers are not known yet.
+
+## ADC
+
+`ox64/adc-bflb` (patches in [patches/adc/](patches/adc/)) adds an IIO driver
+for the BL808 GPADC, based on the bl_mcu_sdk `bflb_adc.c` sequence.
+
+- Ox64 inputs (from the Pine64 pinout): header pin 29 = GPIO11 = ADC3 and
+  pin 34 = GPIO18 = ADC9. ADC0/ADC8 are the Linux console (pins 31/32) and
+  ADC4 is I2C SCL (pin 27), so only 3 and 9 are muxed to analog in the DT.
+- Usage: `cat /sys/bus/iio/devices/iio:device0/in_voltage9_raw`, times
+  `in_voltage_scale` (mV). `in_voltage18_*` (label `vbat`) is the 3.3 V
+  rail; its scale already doubles the VBAT/2 input.
+- Range 0..3.2 V (3.2 V reference), 16-bit results, about ±3 mV noise.
+  Near full scale it reads about 1.8 % low (3.12 V for the 3.18 V rail).
+- Registers: control in AON at 0x2000F90C, result FIFO in GPIP at
+  0x20002000, gain trim in efuse word 0x200560F0 bits [25:14] (differs per chip). The ADC clock (GLB_ADC_CFG0 = 0x181, XCLK/2) is left as
+  the boot code sets it; the clock driver does not model it yet.
+- Pitfall: the vendor init only read-modify-writes gpadc_reg_cmd. Stale
+  mic/sensor-test bits there route a test signal in and every channel
+  reads full scale, so the driver writes the reset value 0xF78 first.
+- Pitfall: Python mmap of /dev/mem does byte accesses, which these
+  registers don't support (reads return the low byte, writes corrupt).
+  Use devmem.
+- Not done: temperature sensor (needs the efuse TSEN offset and a
+  two-step measurement), scan mode, DMA, interrupts, differential mode.
 
 ## Clock consumers
 

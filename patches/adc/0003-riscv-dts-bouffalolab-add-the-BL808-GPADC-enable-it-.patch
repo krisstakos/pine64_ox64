@@ -1,0 +1,61 @@
+From 8c825a5fd08064491f003af2aeddd6815867af82 Mon Sep 17 00:00:00 2001
+From: ox64-dev <ox64-dev@example.invalid>
+Date: Sun, 29 Nov 2026 12:44:50 +0000
+Subject: [PATCH 3/4] riscv: dts: bouffalolab: add the BL808 GPADC, enable it
+ on Ox64
+
+Add the GPADC node and enable it on the Ox64 with its two free ADC
+inputs as analog pins: header pins 29 (GPIO11, ADC3) and 34 (GPIO18,
+ADC9).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../boot/dts/bouffalolab/bl808-pine64-ox64.dts     | 14 ++++++++++++++
+ arch/riscv/boot/dts/bouffalolab/bl808.dtsi         |  9 +++++++++
+ 2 files changed, 23 insertions(+)
+
+diff --git a/arch/riscv/boot/dts/bouffalolab/bl808-pine64-ox64.dts b/arch/riscv/boot/dts/bouffalolab/bl808-pine64-ox64.dts
+index c22760b884d2..56ea4826ea03 100644
+--- a/arch/riscv/boot/dts/bouffalolab/bl808-pine64-ox64.dts
++++ b/arch/riscv/boot/dts/bouffalolab/bl808-pine64-ox64.dts
+@@ -75,3 +75,17 @@ &ipclic {
+ 	status = "okay";
+ };
+ */
++
++&pinctrl {
++	/* header pins 29 (GPIO11, ADC3) and 34 (GPIO18, ADC9) */
++	adc_pins: adc-pins {
++		pins = "GPIO11", "GPIO18";
++		function = "analog";
++	};
++};
++
++&adc {
++	pinctrl-names = "default";
++	pinctrl-0 = <&adc_pins>;
++	status = "okay";
++};
+diff --git a/arch/riscv/boot/dts/bouffalolab/bl808.dtsi b/arch/riscv/boot/dts/bouffalolab/bl808.dtsi
+index 544b99bb4f46..45799c2ca081 100644
+--- a/arch/riscv/boot/dts/bouffalolab/bl808.dtsi
++++ b/arch/riscv/boot/dts/bouffalolab/bl808.dtsi
+@@ -104,6 +104,15 @@ uart0: serial@30002000 {
+ 			status = "disabled";
+ 		};
+ 
++		adc: adc@2000f90c {
++			compatible = "bflb,bl808-gpadc";
++			reg = <0x2000f90c 0x30>, <0x20002000 0x24>,
++			      <0x200560f0 0x4>;
++			reg-names = "aon", "gpip", "trim";
++			#io-channel-cells = <1>;
++			status = "disabled";
++		};
++
+ 		uart1: serial@0x2000AA00 {
+ 			compatible = "bflb,bl808-uart";
+ 			reg = <0x2000AA00 0x0100>;
+-- 
+2.43.0
+
