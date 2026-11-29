@@ -1,0 +1,50 @@
+From d4eef07b279aac70a5254eeb3b84815c3d3a35fe Mon Sep 17 00:00:00 2001
+From: ox64-dev <ox64-dev@example.invalid>
+Date: Sun, 29 Nov 2026 12:59:58 +0000
+Subject: [PATCH] fixup! dt-bindings: iio: adc: add Bouffalo Lab BL808 GPADC
+
+Describe the ADC conversion clock and the GPIP bus clock.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../bindings/iio/adc/bflb,bl808-gpadc.yaml         | 14 ++++++++++++++
+ 1 file changed, 14 insertions(+)
+
+diff --git a/Documentation/devicetree/bindings/iio/adc/bflb,bl808-gpadc.yaml b/Documentation/devicetree/bindings/iio/adc/bflb,bl808-gpadc.yaml
+index 3152bcc18af3..a6b2fe67b56e 100644
+--- a/Documentation/devicetree/bindings/iio/adc/bflb,bl808-gpadc.yaml
++++ b/Documentation/devicetree/bindings/iio/adc/bflb,bl808-gpadc.yaml
+@@ -33,6 +33,16 @@ properties:
+       - const: gpip
+       - const: trim
+ 
++  clocks:
++    items:
++      - description: ADC conversion clock
++      - description: GPIP bus clock
++
++  clock-names:
++    items:
++      - const: adc
++      - const: bus
++
+   "#io-channel-cells":
+     const: 1
+ 
+@@ -45,9 +55,13 @@ additionalProperties: false
+ 
+ examples:
+   - |
++    #include <dt-bindings/clock/bflb,bl808-clk.h>
++
+     adc@2000f90c {
+         compatible = "bflb,bl808-gpadc";
+         reg = <0x2000f90c 0x30>, <0x20002000 0x24>, <0x200560f0 0x4>;
+         reg-names = "aon", "gpip", "trim";
++        clocks = <&glb_clk BL808_GLB_GPADC>, <&glb_clk BL808_GLB_GATE_GPIP>;
++        clock-names = "adc", "bus";
+         #io-channel-cells = <1>;
+     };
+-- 
+2.43.0
+

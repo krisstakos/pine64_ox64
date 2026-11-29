@@ -1,0 +1,43 @@
+From 3331e2454f9536784785888ea9ed1190bfcbfc7b Mon Sep 17 00:00:00 2001
+From: ox64-dev <ox64-dev@example.invalid>
+Date: Sun, 29 Nov 2026 13:04:28 +0000
+Subject: [PATCH] fixup! dt-bindings: iio: adc: add Bouffalo Lab BL808 GPADC
+
+The trim word also holds the temperature sensor offset.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../devicetree/bindings/iio/adc/bflb,bl808-gpadc.yaml  | 10 ++++++----
+ 1 file changed, 6 insertions(+), 4 deletions(-)
+
+diff --git a/Documentation/devicetree/bindings/iio/adc/bflb,bl808-gpadc.yaml b/Documentation/devicetree/bindings/iio/adc/bflb,bl808-gpadc.yaml
+index a6b2fe67b56e..5afc1ab633a7 100644
+--- a/Documentation/devicetree/bindings/iio/adc/bflb,bl808-gpadc.yaml
++++ b/Documentation/devicetree/bindings/iio/adc/bflb,bl808-gpadc.yaml
+@@ -10,9 +10,10 @@ maintainers:
+   - ox64-dev <ox64-dev@example.invalid>
+ 
+ description:
+-  The BL808 GPADC converts one of 12 external inputs, or half the battery
+-  voltage, against ground. Its control registers are in the always-on
+-  (AON) block and its result FIFO in the GPIP block. The gain trim is
++  The BL808 GPADC converts one of 12 external inputs, half the battery
++  voltage or the internal temperature sensor, against ground. Its control
++  registers are in the always-on (AON) block and its result FIFO in the
++  GPIP block. The gain trim and the temperature sensor offset are
+   programmed in an efuse word.
+ 
+ properties:
+@@ -24,7 +25,8 @@ properties:
+     items:
+       - description: GPADC control registers in the AON block
+       - description: GPIP block with the result FIFO
+-      - description: efuse word holding the gain trim
++      - description: efuse word holding the gain trim and the temperature
++          sensor offset
+ 
+   reg-names:
+     minItems: 2
+-- 
+2.43.0
+

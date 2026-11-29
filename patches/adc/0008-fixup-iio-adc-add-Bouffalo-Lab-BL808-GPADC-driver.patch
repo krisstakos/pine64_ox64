@@ -1,0 +1,56 @@
+From db970c3e28a470402196099b6ca1a4456042b34b Mon Sep 17 00:00:00 2001
+From: ox64-dev <ox64-dev@example.invalid>
+Date: Sun, 29 Nov 2026 12:59:59 +0000
+Subject: [PATCH] fixup! iio: adc: add Bouffalo Lab BL808 GPADC driver
+
+Take and enable the optional ADC and bus clocks.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/iio/adc/bflb-gpadc.c | 12 +++++++++++-
+ 1 file changed, 11 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/iio/adc/bflb-gpadc.c b/drivers/iio/adc/bflb-gpadc.c
+index 6616098a9d97..bb19015e57a0 100644
+--- a/drivers/iio/adc/bflb-gpadc.c
++++ b/drivers/iio/adc/bflb-gpadc.c
+@@ -7,11 +7,13 @@
+  * conversion against ground in 16-bit mode with the 3.2 V reference.
+  * The factory gain trim comes from an efuse word.
+  *
+- * The ADC clock (GLB_ADC_CFG0) is left as the boot code sets it up.
++ * The ADC and bus clocks are optional: without them the driver relies on
++ * the boot code having enabled them.
+  */
+ 
+ #include <linux/bitfield.h>
+ #include <linux/bitops.h>
++#include <linux/clk.h>
+ #include <linux/delay.h>
+ #include <linux/io.h>
+ #include <linux/iopoll.h>
+@@ -268,6 +270,7 @@ static int bflb_gpadc_probe(struct platform_device *pdev)
+ 	struct device *dev = &pdev->dev;
+ 	struct iio_dev *indio_dev;
+ 	struct bflb_gpadc *adc;
++	struct clk *clk;
+ 	int ret;
+ 
+ 	indio_dev = devm_iio_device_alloc(dev, sizeof(*adc));
+@@ -282,6 +285,13 @@ static int bflb_gpadc_probe(struct platform_device *pdev)
+ 	if (IS_ERR(adc->gpip))
+ 		return PTR_ERR(adc->gpip);
+ 
++	clk = devm_clk_get_optional_enabled(dev, "bus");
++	if (IS_ERR(clk))
++		return dev_err_probe(dev, PTR_ERR(clk), "failed to get bus clock\n");
++	clk = devm_clk_get_optional_enabled(dev, "adc");
++	if (IS_ERR(clk))
++		return dev_err_probe(dev, PTR_ERR(clk), "failed to get ADC clock\n");
++
+ 	ret = devm_mutex_init(dev, &adc->lock);
+ 	if (ret)
+ 		return ret;
+-- 
+2.43.0
+

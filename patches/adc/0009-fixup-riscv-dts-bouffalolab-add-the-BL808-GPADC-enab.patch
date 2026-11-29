@@ -1,0 +1,30 @@
+From d658b8c09fe1eab354f2ba1187a1fb2c7e6b73cf Mon Sep 17 00:00:00 2001
+From: ox64-dev <ox64-dev@example.invalid>
+Date: Sun, 29 Nov 2026 13:00:00 +0000
+Subject: [PATCH] fixup! riscv: dts: bouffalolab: add the BL808 GPADC, enable
+ it on Ox64
+
+Give the GPADC its clocks from the GLB clock controller.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ arch/riscv/boot/dts/bouffalolab/bl808.dtsi | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/arch/riscv/boot/dts/bouffalolab/bl808.dtsi b/arch/riscv/boot/dts/bouffalolab/bl808.dtsi
+index 45799c2ca081..4270e3532e96 100644
+--- a/arch/riscv/boot/dts/bouffalolab/bl808.dtsi
++++ b/arch/riscv/boot/dts/bouffalolab/bl808.dtsi
+@@ -109,6 +109,9 @@ adc: adc@2000f90c {
+ 			reg = <0x2000f90c 0x30>, <0x20002000 0x24>,
+ 			      <0x200560f0 0x4>;
+ 			reg-names = "aon", "gpip", "trim";
++			clocks = <&glb_clk BL808_GLB_GPADC>,
++				 <&glb_clk BL808_GLB_GATE_GPIP>;
++			clock-names = "adc", "bus";
+ 			#io-channel-cells = <1>;
+ 			status = "disabled";
+ 		};
+-- 
+2.43.0
+
