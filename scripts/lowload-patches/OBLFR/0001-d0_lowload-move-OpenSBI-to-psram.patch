@@ -1,0 +1,16 @@
+d0_lowload: copy OpenSBI to PSRAM 0x53800000 instead of 0x3ef80000
+(matches buildroot-patches/global/opensbi/0003). PMP entry 4 already
+covers the PSRAM; OpenSBI reprograms the PMP for its own region.
+
+diff --git a/apps/d0_lowload/src/main.c b/apps/d0_lowload/src/main.c
+--- a/apps/d0_lowload/src/main.c
++++ b/apps/d0_lowload/src/main.c
+@@ -36,7 +36,7 @@
+ extern void unlz4(const void *aSource, void *aDestination, uint32_t FileLen);
+ 
+ #define VM_LINUX_DST_ADDR 0x50000000
+-#define OPENSBI_DST_ADDR 0x3EF80000
++#define OPENSBI_DST_ADDR 0x53800000
+ #define DTB_DST_ADDR 0x51ff8000
+ #define BOOT_HDR_SRC_ADDR 0x5d5ff000
+ 
