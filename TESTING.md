@@ -88,6 +88,7 @@ one build directory.
 | Buffered capture, pin 34 unconnected: `python3 adc-stream-test.py` (scan order, every rate within 2 %, a 100 Hz / 25 % PWM on GPIO18 recovered from the samples); `python3 adc-capture.py 30 3 9 18` reports 0 order slips and 0 FIFO overruns; stopping it mid-capture (`kill -STOP`, wait 8 s, `kill -CONT`) gives FIFO overruns: 1 | `adc-bflb` + `dma-bflb` |
 | Differential, pins 29 and 34 unconnected: `python3 adc-diff-test.py` (four GPIO level combinations vs the single-ended reads, buffered PWM with signed samples, mixed scan refused) | `adc-bflb` + `dma-bflb` + `pwm-bflb` |
 | `cat /sys/class/thermal/thermal_zone0/{type,temp,mode}`: chip-thermal, 40-70 °C, enabled; `cat /sys/class/hwmon/hwmon0/name` is chip_thermal. During a buffered capture the zone reads ENODATA and is still enabled afterwards | `adc-bflb` + generic-adc-thermal |
+| `python3 dac-selftest.py` (leave pin 29 unconnected): ADC3 reads about 213 mV at code 0 and 1815 mV at code 1023, in a straight line (worst deviation about 1 mV), "OK" | `dac-bflb` + `adc-bflb` |
 | Host mode: plug a USB stick in (via an OTG adapter/powered hub); `dmesg` shows "new high-speed USB device", `/dev/sda` appears | `usb-bflb` |
 | `dmesg \| grep -i dma` shows the 2000c000.dma-controller probing; `ls /sys/class/dma/` lists dma0chan0..7 | `dma-bflb` |
 | With the test overlay from the I2S notes: `aplay -l` lists the card; BCLK/FS toggle on a scope during `speaker-test` | `i2s-bflb` (+ `dma-bflb`) |
