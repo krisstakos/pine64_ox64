@@ -1,0 +1,303 @@
+From bffc79451827e75e4cd2d486bc103bab9094a6b8 Mon Sep 17 00:00:00 2001
+From: ox64-dev <ox64-dev@example.invalid>
+Date: Sun, 29 Nov 2026 15:27:41 +0000
+Subject: [PATCH 27/30] fixup! iio: adc: add Bouffalo Lab BL808 GPADC driver
+
+Differential channels from the device tree: signed results, twice the
+single-ended scale, direct reads and buffered scans (a scan cannot mix
+single-ended and differential channels, the mode is global).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/iio/adc/bflb-gpadc.c | 145 +++++++++++++++++++++++++++++++++--
+ 1 file changed, 138 insertions(+), 7 deletions(-)
+
+diff --git a/drivers/iio/adc/bflb-gpadc.c b/drivers/iio/adc/bflb-gpadc.c
+index 52868dc0ec5a..fffab15b63c1 100644
+--- a/drivers/iio/adc/bflb-gpadc.c
++++ b/drivers/iio/adc/bflb-gpadc.c
+@@ -7,6 +7,12 @@
+  * conversion against ground in 16-bit mode with the 3.2 V reference.
+  * The factory gain trim comes from an efuse word.
+  *
++ * Differential pairs of external inputs are described in the device tree
++ * (channel@N with diff-channels). The converter's differential mode is
++ * global and gives signed results at half the resolution (+-32768 for
++ * +-3.2 V), so a buffered scan is either all single-ended or all
++ * differential.
++ *
+  * The internal temperature sensor is read with the vendor SDK's method:
+  * two conversions of the sensor diode at two bias currents, 2.0 V
+  * reference, temp = (|v0 - v1| - offset) / 7.753 degC, with the offset
+@@ -48,6 +54,7 @@
+ #include <linux/module.h>
+ #include <linux/mutex.h>
+ #include <linux/platform_device.h>
++#include <linux/property.h>
+ #include <linux/spinlock.h>
+ #include <linux/workqueue.h>
+ 
+@@ -78,6 +85,7 @@
+ #define  GPADC_V11_SEL		GENMASK(28, 27)
+ #define  GPADC_V18_SEL		GENMASK(30, 29)
+ #define GPADC_CONFIG2		0x08
++#define  GPADC_DIFF_MODE	BIT(2)	/* signed results, NEG_SEL used */
+ #define  GPADC_VREF_2V		BIT(3)
+ #define  GPADC_VBAT_EN		BIT(4)
+ #define  GPADC_TSEXT_SEL	BIT(5)
+@@ -120,6 +128,7 @@
+ #define  GPIP_FIFO_THL		GENMASK(23, 22)
+ #define GPIP_DATA		0x04
+ #define  GPIP_DATA_VALUE	GENMASK(15, 0)
++#define  GPIP_DATA_NEG		GENMASK(20, 16)
+ #define  GPIP_DATA_CHAN		GENMASK(25, 21)
+ 
+ /* efuse word with the gain trim and the temperature sensor offset */
+@@ -133,6 +142,9 @@
+ #define GPADC_CHAN_TSEN		14
+ #define GPADC_CHAN_VBAT_HALF	18
+ #define GPADC_CHAN_GND		23
++#define GPADC_NUM_EXT		12	/* external inputs 0-11 */
++#define GPADC_NUM_DIFF		GPADC_SCAN_SLOTS
++#define GPADC_SCAN_INDEX_DIFF	13	/* after 0-11 and vbat */
+ 
+ /* gpadc_reg_cmd after reset: both inputs on channel 15, nothing enabled */
+ #define GPADC_CMD_RESET		0xf78
+@@ -174,18 +186,31 @@ static void bflb_gpadc_update(void __iomem *reg, u32 mask, u32 val)
+ 	writel((readl(reg) & ~mask) | val, reg);
+ }
+ 
++/* differential mode is global: signed results, NEG_SEL instead of ground */
++static void bflb_gpadc_set_diff(struct bflb_gpadc *adc, bool diff)
++{
++	bflb_gpadc_update(adc->aon + GPADC_CONFIG2, GPADC_DIFF_MODE,
++			  diff ? GPADC_DIFF_MODE : 0);
++	bflb_gpadc_update(adc->aon + GPADC_CMD, GPADC_NEG_GND,
++			  diff ? 0 : GPADC_NEG_GND);
++}
++
++/* one conversion of chan against neg (GPADC_CHAN_GND: single-ended) */
+ static int bflb_gpadc_convert(struct bflb_gpadc *adc, unsigned int chan,
+-			      int *val)
++			      unsigned int neg, int *val)
+ {
++	bool diff = neg != GPADC_CHAN_GND;
+ 	u32 cfg, data;
+ 	int ret;
+ 
+ 	if (chan == GPADC_CHAN_VBAT_HALF)
+ 		bflb_gpadc_update(adc->aon + GPADC_CONFIG2, 0, GPADC_VBAT_EN);
++	if (diff)
++		bflb_gpadc_set_diff(adc, true);
+ 
+ 	bflb_gpadc_update(adc->aon + GPADC_CMD, GPADC_POS_SEL | GPADC_NEG_SEL,
+ 			  FIELD_PREP(GPADC_POS_SEL, chan) |
+-			  FIELD_PREP(GPADC_NEG_SEL, GPADC_CHAN_GND));
++			  FIELD_PREP(GPADC_NEG_SEL, neg));
+ 
+ 	bflb_gpadc_update(adc->gpip + GPIP_CONFIG, 0, GPIP_FIFO_CLR);
+ 	bflb_gpadc_update(adc->gpip + GPIP_CONFIG, GPIP_FIFO_CLR, 0);
+@@ -203,13 +228,18 @@ static int bflb_gpadc_convert(struct bflb_gpadc *adc, unsigned int chan,
+ 	bflb_gpadc_update(adc->aon + GPADC_CMD, GPADC_CONV_START, 0);
+ 	if (chan == GPADC_CHAN_VBAT_HALF)
+ 		bflb_gpadc_update(adc->aon + GPADC_CONFIG2, GPADC_VBAT_EN, 0);
++	if (diff)
++		bflb_gpadc_set_diff(adc, false);
+ 
+ 	if (ret)
+ 		return ret;
+-	if (FIELD_GET(GPIP_DATA_CHAN, data) != chan)
++	if (FIELD_GET(GPIP_DATA_CHAN, data) != chan ||
++	    (diff && FIELD_GET(GPIP_DATA_NEG, data) != neg))
+ 		return -EIO;
+ 
+ 	*val = FIELD_GET(GPIP_DATA_VALUE, data);
++	if (diff)
++		*val = sign_extend32(*val, 15);
+ 	return 0;
+ }
+ 
+@@ -288,7 +318,10 @@ static int bflb_gpadc_read_raw(struct iio_dev *indio_dev,
+ 			return chan->type == IIO_TEMP ? -EAGAIN : -EBUSY;
+ 		mutex_lock(&adc->lock);
+ 		if (mask == IIO_CHAN_INFO_RAW)
+-			ret = bflb_gpadc_convert(adc, chan->channel, val);
++			ret = bflb_gpadc_convert(adc, chan->channel,
++						 chan->differential ?
++						 chan->channel2 : GPADC_CHAN_GND,
++						 val);
+ 		else
+ 			ret = bflb_gpadc_read_temp(adc, val);
+ 		mutex_unlock(&adc->lock);
+@@ -298,8 +331,13 @@ static int bflb_gpadc_read_raw(struct iio_dev *indio_dev,
+ 		*val = bflb_gpadc_freq(adc, adc->clk_div);
+ 		return IIO_VAL_INT;
+ 	case IIO_CHAN_INFO_SCALE:
+-		/* mV per LSB: 3200 / 65536 / gain, the trim folded in */
++		/*
++		 * mV per LSB: 3200 / 65536 / gain, the trim folded in;
++		 * differential results are signed, +-32768 for +-3.2 V
++		 */
+ 		*val = GPADC_REF_MV * GPADC_TRIM_ONE / 65536;
++		if (chan->differential)
++			*val *= 2;
+ 		if (chan->channel == GPADC_CHAN_VBAT_HALF)
+ 			*val *= 2;	/* report the battery voltage itself */
+ 		*val2 = adc->gain;
+@@ -356,6 +394,9 @@ static int bflb_gpadc_write_raw(struct iio_dev *indio_dev,
+ static int bflb_gpadc_read_label(struct iio_dev *indio_dev,
+ 				 struct iio_chan_spec const *chan, char *label)
+ {
++	if (chan->differential)
++		return sysfs_emit(label, "adc%d-adc%d\n", chan->channel,
++				  chan->channel2);
+ 	if (chan->channel == GPADC_CHAN_VBAT_HALF)
+ 		return sysfs_emit(label, "vbat\n");
+ 	if (chan->type == IIO_TEMP)
+@@ -517,13 +558,80 @@ static void bflb_gpadc_rearm(struct work_struct *work)
+ 	spin_unlock_irqrestore(&adc->gpip_lock, flags);
+ }
+ 
++/*
++ * Differential inputs come from the device tree, one channel@N child with
++ * diff-channels = <pos neg> each; they follow the fixed channels.
++ */
++static int bflb_gpadc_add_diff_channels(struct device *dev,
++					struct iio_dev *indio_dev)
++{
++	const unsigned int nfixed = ARRAY_SIZE(bflb_gpadc_channels);
++	struct iio_chan_spec *chans, *chan;
++	unsigned int n;
++	u32 in[2];
++	int ret;
++
++	n = device_get_child_node_count(dev);
++	if (!n)
++		return 0;
++	if (n > GPADC_NUM_DIFF)
++		return dev_err_probe(dev, -EINVAL,
++				     "at most %d differential channels\n",
++				     GPADC_NUM_DIFF);
++
++	chans = devm_kcalloc(dev, nfixed + n, sizeof(*chans), GFP_KERNEL);
++	if (!chans)
++		return -ENOMEM;
++	memcpy(chans, bflb_gpadc_channels, sizeof(bflb_gpadc_channels));
++
++	chan = &chans[nfixed];
++	device_for_each_child_node_scoped(dev, child) {
++		ret = fwnode_property_read_u32_array(child, "diff-channels",
++						     in, ARRAY_SIZE(in));
++		if (ret)
++			return dev_err_probe(dev, ret, "%pfwP: no diff-channels\n",
++					     child);
++		if (in[0] >= GPADC_NUM_EXT || in[1] >= GPADC_NUM_EXT ||
++		    in[0] == in[1])
++			return dev_err_probe(dev, -EINVAL,
++					     "%pfwP: bad inputs %u-%u\n",
++					     child, in[0], in[1]);
++
++		*chan = (struct iio_chan_spec) {
++			.type = IIO_VOLTAGE,
++			.indexed = 1,
++			.differential = 1,
++			.channel = in[0],
++			.channel2 = in[1],
++			.info_mask_separate = BIT(IIO_CHAN_INFO_RAW) |
++					      BIT(IIO_CHAN_INFO_SCALE),
++			.info_mask_shared_by_all =
++				BIT(IIO_CHAN_INFO_SAMP_FREQ),
++			.info_mask_shared_by_all_available =
++				BIT(IIO_CHAN_INFO_SAMP_FREQ),
++			.scan_index = GPADC_SCAN_INDEX_DIFF + (chan - &chans[nfixed]),
++			.scan_type = {
++				.sign = 's',
++				.realbits = 16,
++				.storagebits = 32,
++				.endianness = IIO_LE,
++			},
++		};
++		chan++;
++	}
++
++	indio_dev->channels = chans;
++	indio_dev->num_channels = nfixed + n;
++	return 0;
++}
++
+ static int bflb_gpadc_buffer_postenable(struct iio_dev *indio_dev)
+ {
+ 	struct bflb_gpadc *adc = iio_priv(indio_dev);
+ 	const unsigned long *mask = indio_dev->active_scan_mask;
+ 	u32 pos[2] = { }, neg[2] = { };
+ 	unsigned int bit, n = 0;
+-	bool vbat = false;
++	bool vbat = false, diff = false;
+ 
+ 	/* program the enabled channels into the scan slots, in scan order */
+ 	for_each_set_bit(bit, mask, iio_get_masklength(indio_dev)) {
+@@ -532,8 +640,10 @@ static int bflb_gpadc_buffer_postenable(struct iio_dev *indio_dev)
+ 		if (n == GPADC_SCAN_SLOTS)
+ 			return -EINVAL;
+ 		vbat |= chan->channel == GPADC_CHAN_VBAT_HALF;
++		diff |= chan->differential;
+ 		pos[n / 6] |= chan->channel << (n % 6 * 5);
+-		neg[n / 6] |= GPADC_CHAN_GND << (n % 6 * 5);
++		neg[n / 6] |= (chan->differential ? chan->channel2 :
++			       GPADC_CHAN_GND) << (n % 6 * 5);
+ 		n++;
+ 	}
+ 	if (!n)
+@@ -546,6 +656,8 @@ static int bflb_gpadc_buffer_postenable(struct iio_dev *indio_dev)
+ 	writel(neg[1], adc->aon + GPADC_SCN_NEG2);
+ 	if (vbat)
+ 		bflb_gpadc_update(adc->aon + GPADC_CONFIG2, 0, GPADC_VBAT_EN);
++	if (diff)
++		bflb_gpadc_set_diff(adc, true);
+ 
+ 	adc->saved_cfg1 = readl(adc->aon + GPADC_CONFIG1);
+ 	bflb_gpadc_update(adc->aon + GPADC_CONFIG1, GPADC_SCAN_LENGTH,
+@@ -587,6 +699,7 @@ static int bflb_gpadc_buffer_predisable(struct iio_dev *indio_dev)
+ 	bflb_gpadc_update(adc->aon + GPADC_CMD, GPADC_CONV_START, 0);
+ 	writel(adc->saved_cfg1, adc->aon + GPADC_CONFIG1);
+ 	bflb_gpadc_update(adc->aon + GPADC_CONFIG2, GPADC_VBAT_EN, 0);
++	bflb_gpadc_set_diff(adc, false);
+ 	bflb_gpadc_update(adc->gpip + GPIP_CONFIG, GPIP_DMA_EN, GPIP_FIFO_CLR);
+ 	bflb_gpadc_update(adc->gpip + GPIP_CONFIG, GPIP_FIFO_CLR, 0);
+ 	mutex_unlock(&adc->lock);
+@@ -594,7 +707,22 @@ static int bflb_gpadc_buffer_predisable(struct iio_dev *indio_dev)
+ 	return 0;
+ }
+ 
++/* the mode is global: a scan is all single-ended or all differential */
++static bool bflb_gpadc_validate_scan_mask(struct iio_dev *indio_dev,
++					  const unsigned long *mask)
++{
++	unsigned int bit, diff = 0, n = 0;
++
++	for_each_set_bit(bit, mask, iio_get_masklength(indio_dev)) {
++		diff += indio_dev->channels[bit].differential;
++		n++;
++	}
++
++	return n <= GPADC_SCAN_SLOTS && (!diff || diff == n);
++}
++
+ static const struct iio_buffer_setup_ops bflb_gpadc_buffer_ops = {
++	.validate_scan_mask = bflb_gpadc_validate_scan_mask,
+ 	.postenable = bflb_gpadc_buffer_postenable,
+ 	.predisable = bflb_gpadc_buffer_predisable,
+ };
+@@ -767,6 +895,9 @@ static int bflb_gpadc_probe(struct platform_device *pdev)
+ 	indio_dev->modes = INDIO_DIRECT_MODE;
+ 	indio_dev->channels = bflb_gpadc_channels;
+ 	indio_dev->num_channels = ARRAY_SIZE(bflb_gpadc_channels);
++	ret = bflb_gpadc_add_diff_channels(dev, indio_dev);
++	if (ret)
++		return ret;
+ 
+ 	ret = bflb_gpadc_setup_dma(dev, indio_dev, res->start);
+ 	if (ret)
+-- 
+2.43.0
+

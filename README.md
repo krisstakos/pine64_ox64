@@ -76,7 +76,7 @@ messages. The topics own disjoint files, so they merge without conflicts.
 | `ox64/reboot-bflb` | **new:** `syscon-reboot` node (GLB_SWRST_CFG2 power-on reset), on top of dma-bflb for the GLB syscon node. Needs the firmware-m0-loader fix. See [Reboot](#reboot) | written here; board-tested 2026-11-28 (`reboot` comes back, 4/4) |
 | `ox64/clk-consumers` | **new:** clk-bflb + spi/i2c/pwm/usb merged, then one DT commit: D0 UART/I2C/SPI take MM_GLB clocks (placeholders dropped), uart1 takes the new GLB MCU UART clock, PWM gets its bus gate, GLB clocks get `bflb,pds`. Driver side on clk-bflb (MCU system clock tree, MCU UART clock, as `fixup!` commits) and pwm-bflb (optional `bus` clock). See [Clock consumers](#clock-consumers) | **board-tested 2026-11-28** on integration 9ce62728dded: all tests pass |
 | `ox64/wdt-bflb` | **new:** watchdog driver for the MCU timer block (`bflb_wdt`, 1..511 s, reports a watchdog reset as `WDIOF_CARDRESET`) + binding + DTS (f32k fixed clock, timer gate as bus clock), on top of clk-bflb. Needs the firmware-m0-loader fix below. See [Watchdog](#watchdog) | **board-tested 2026-11-28**: feeds, stops on magic close, resets the chip and comes back |
-| `ox64/adc-bflb` | **new:** IIO driver for the GPADC (12 external channels + battery, 16-bit, efuse gain trim, chip temperature + thermal zone, DMA buffered capture at 2.4-9.8 k words/s) + binding + DTS (enabled on Ox64 pins 29/34), on top of clk-bflb. See [ADC](#adc) | **board-tested 2026-11-29**: both header channels read 0 V / 3.3 V correctly, vbat 3.175 V |
+| `ox64/adc-bflb` | **new:** IIO driver for the GPADC (12 external channels + battery, 16-bit, efuse gain trim, differential pairs from DT, chip temperature + thermal zone, DMA buffered capture + overrun counter at 2.4-9.8 k words/s) + binding + DTS (enabled on Ox64 pins 29/34), on top of clk-bflb. See [ADC](#adc) | **board-tested 2026-11-29**: both header channels read 0 V / 3.3 V correctly, vbat 3.175 V |
 | `ox64/integration` | `origin/master` + merge of all `ox64/*` | builds clean, 0 warnings; **boot-tested 2026-11-28** (d8913c37a9a4): same drivers bind as on the test kernel plus the clock controllers; SD, Wi-Fi (STA), hwrng, I2C bus scan, PWM sysfs and `reboot` work. Only SDH and DMA0 take clocks from the clock driver so far; the other drivers still use fixed DT clocks, and the MCU bus gates report rate 0 (bus clock not modelled) |
 | `ox64-ref/openbouffalo-v6.5` | the untouched stack on v6.5 | known-good reference |
 
@@ -404,6 +404,21 @@ for the BL808 GPADC, based on the bl_mcu_sdk `bflb_adc.c` sequence.
     was seen once at the end of a 30 s capture early on; it did not come
     back in five later long runs, 150 enable/disable cycles or the overrun
     tests, and the cause is unknown (no oops, watchdog inactive).
+- Differential inputs (patches 0026-0030): DT children `channel@N {
+  reg = <N>; diff-channels = <pos neg>; }` (inputs 0-11) add channels
+  `in_voltageP-voltageN_raw/_scale/_label`. Ox64 has `channel@0` =
+  ADC3 - ADC9 (pin 29 minus pin 34). Hardware: CONFIG2 DIFF_MODE bit 2,
+  CMD NEG_GND bit 13 cleared, NEG_SEL = negative input; results are signed
+  16-bit, +-32768 = +-3.2 V, so the scale is twice the single-ended one
+  (0.100 mV). The mode is global: the driver switches it per conversion,
+  and a buffered scan is all single-ended or all differential (enabling a
+  mixed set fails with EINVAL at the `_en` write). Buffer type `le:s16/32`;
+  the word's [20:16] holds the negative input. Measured: 3110.8 mV
+  differential vs 3111.3 from the two single-ended reads, -3113.4 for the
+  reverse, about -8 mV with both pins high; buffered PWM on pin 34 with pin
+  29 low gives 25.0 % at -3091 mV. Pitfall: the scan code looks channels up
+  by scan index, so differential channels use their array index (14+, after
+  the temperature at 13).
 - Overrun counter (patches 0023-0025): `iio:device0/fifo_overruns`, reset
   on every buffer enable, from the GPADC interrupt `interrupts-extended =
   <&m0ic 25>` (GPADC_DMA_IRQn in the SDK). GPIP_CONFIG: FIFO_OVERRUN bit 5
@@ -429,8 +444,8 @@ for the BL808 GPADC, based on the bl_mcu_sdk `bflb_adc.c` sequence.
     instead of backing off and disabling the zone after about 2 minutes of
     errors. Tested with a 150 s capture: zone still enabled afterwards, no
     "Temperature check failed".
-- Not done: differential mode; the GPADC's other interrupt sources
-  (ready, underrun, AON saturation) are unused.
+- Not done: the GPADC's other interrupt sources (ready, underrun, AON
+  saturation) are unused; PGA gain and the 12/14-bit modes are fixed.
 
 ## Clock consumers
 

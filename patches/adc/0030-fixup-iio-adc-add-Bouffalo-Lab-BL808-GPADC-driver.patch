@@ -1,0 +1,39 @@
+From 47243270029e5e1825bbe3d488a276aaa6cad48c Mon Sep 17 00:00:00 2001
+From: ox64-dev <ox64-dev@example.invalid>
+Date: Sun, 29 Nov 2026 15:35:22 +0000
+Subject: [PATCH 30/30] fixup! iio: adc: add Bouffalo Lab BL808 GPADC driver
+
+Differential channels take their array index as scan index: the scan
+setup and mask check look channels up by it, and index 13 is the
+temperature.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/iio/adc/bflb-gpadc.c | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/iio/adc/bflb-gpadc.c b/drivers/iio/adc/bflb-gpadc.c
+index c34ae4f4575b..fabd5a16b4c7 100644
+--- a/drivers/iio/adc/bflb-gpadc.c
++++ b/drivers/iio/adc/bflb-gpadc.c
+@@ -144,7 +144,6 @@
+ #define GPADC_CHAN_GND		23
+ #define GPADC_NUM_EXT		12	/* external inputs 0-11 */
+ #define GPADC_NUM_DIFF		GPADC_SCAN_SLOTS
+-#define GPADC_SCAN_INDEX_DIFF	13	/* after 0-11 and vbat */
+ 
+ /* gpadc_reg_cmd after reset: both inputs on channel 15, nothing enabled */
+ #define GPADC_CMD_RESET		0xf78
+@@ -608,7 +607,8 @@ static int bflb_gpadc_add_diff_channels(struct device *dev,
+ 				BIT(IIO_CHAN_INFO_SAMP_FREQ),
+ 			.info_mask_shared_by_all_available =
+ 				BIT(IIO_CHAN_INFO_SAMP_FREQ),
+-			.scan_index = GPADC_SCAN_INDEX_DIFF + i,
++			/* the scan code looks channels up by scan index */
++			.scan_index = nfixed + i,
+ 			.scan_type = {
+ 				.sign = 's',
+ 				.realbits = 16,
+-- 
+2.43.0
+
