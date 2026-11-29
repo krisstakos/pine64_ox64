@@ -10,6 +10,25 @@ export CROSS_COMPILE=riscv64-unknown-elf-
 unset ARCH
 mkdir -p /work/out/firmware
 
+# Local patches from scripts/lowload-patches/<repo>/, applied once (a
+# patch that already reverse-applies is skipped). The source checkouts
+# then have local changes, which fetch.sh leaves alone.
+#
+# OBLFR 0001: d0_lowload copies OpenSBI to 0x3efc0000 instead of
+# 0x3ef80000, which is the NPU's working SRAM. It must match the OpenSBI
+# FW_TEXT_START (scripts/buildroot-patches/global/opensbi).
+for repo in OBLFR; do
+    for p in /work/scripts/lowload-patches/$repo/*.patch; do
+        [ -f "$p" ] || continue
+        if git -C /work/src/$repo apply -R --check "$p" 2>/dev/null; then
+            echo ">> $repo: $(basename "$p") already applied"
+        else
+            echo ">> $repo: applying $(basename "$p")"
+            git -C /work/src/$repo apply "$p"
+        fi
+    done
+done
+
 for core in m0 d0; do
     app=/work/src/OBLFR/apps/${core}_lowload
     echo ">> building ${core}_lowload"
