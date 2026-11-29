@@ -1,0 +1,30 @@
+From 2e699710dd7393e7fff9add46375044423fe0c36 Mon Sep 17 00:00:00 2001
+From: ox64-dev <ox64-dev@example.invalid>
+Date: Sun, 29 Nov 2026 14:56:26 +0000
+Subject: [PATCH 20/22] fixup! dt-bindings: iio: adc: add Bouffalo Lab BL808
+ GPADC
+
+Say what the io-channel specifier cell means.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../devicetree/bindings/iio/adc/bflb,bl808-gpadc.yaml          | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/Documentation/devicetree/bindings/iio/adc/bflb,bl808-gpadc.yaml b/Documentation/devicetree/bindings/iio/adc/bflb,bl808-gpadc.yaml
+index 2ec7ae7857a5..7d2f26b5c201 100644
+--- a/Documentation/devicetree/bindings/iio/adc/bflb,bl808-gpadc.yaml
++++ b/Documentation/devicetree/bindings/iio/adc/bflb,bl808-gpadc.yaml
+@@ -54,6 +54,9 @@ properties:
+ 
+   "#io-channel-cells":
+     const: 1
++    description:
++      The hardware channel number - 0 to 11 for the external inputs, 14 for
++      the internal temperature sensor, 18 for the battery (VBAT/2) input.
+ 
+ required:
+   - compatible
+-- 
+2.43.0
+

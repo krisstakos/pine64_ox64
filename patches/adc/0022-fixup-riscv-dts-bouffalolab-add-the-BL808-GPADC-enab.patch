@@ -1,0 +1,64 @@
+From 58f29cf282fc9b9331d96b5a637113638c711383 Mon Sep 17 00:00:00 2001
+From: ox64-dev <ox64-dev@example.invalid>
+Date: Sun, 29 Nov 2026 14:56:27 +0000
+Subject: [PATCH 22/22] fixup! riscv: dts: bouffalolab: add the BL808 GPADC,
+ enable it on Ox64
+
+Add a generic-adc-thermal sensor on the GPADC temperature channel and a
+chip thermal zone with a 110 degC critical trip; enable it on Ox64.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../dts/bouffalolab/bl808-pine64-ox64.dts     |  4 +++
+ arch/riscv/boot/dts/bouffalolab/bl808.dtsi    | 25 +++++++++++++++++++
+ 2 files changed, 29 insertions(+)
+
+diff --git a/arch/riscv/boot/dts/bouffalolab/bl808-pine64-ox64.dts b/arch/riscv/boot/dts/bouffalolab/bl808-pine64-ox64.dts
+index 56ea4826ea03..3d4fc80e5c2b 100644
+--- a/arch/riscv/boot/dts/bouffalolab/bl808-pine64-ox64.dts
++++ b/arch/riscv/boot/dts/bouffalolab/bl808-pine64-ox64.dts
+@@ -89,3 +89,7 @@ &adc {
+ 	pinctrl-0 = <&adc_pins>;
+ 	status = "okay";
+ };
++
++&chip_temp {
++	status = "okay";
++};
+diff --git a/arch/riscv/boot/dts/bouffalolab/bl808.dtsi b/arch/riscv/boot/dts/bouffalolab/bl808.dtsi
+index 6bdbb02e54e0..8f3865ab353f 100644
+--- a/arch/riscv/boot/dts/bouffalolab/bl808.dtsi
++++ b/arch/riscv/boot/dts/bouffalolab/bl808.dtsi
+@@ -218,4 +218,29 @@ glb_clk: clock-controller {
+ 			      "cpupll_div2p5", "cpupll_div4", "cpupll_div5";
+ 		#clock-cells = <1>;
+ 	};
++
++	/* the GPADC's internal temperature sensor (channel 14) */
++	chip_temp: thermal-sensor {
++		compatible = "generic-adc-thermal";
++		#thermal-sensor-cells = <0>;
++		io-channels = <&adc 14>;
++		io-channel-names = "sensor-channel";
++		status = "disabled";
++	};
++
++	thermal-zones {
++		chip-thermal {
++			polling-delay = <5000>;
++			polling-delay-passive = <0>;
++			thermal-sensors = <&chip_temp>;
++
++			trips {
++				chip-crit {
++					temperature = <110000>;
++					hysteresis = <2000>;
++					type = "critical";
++				};
++			};
++		};
++	};
+ };
+-- 
+2.43.0
+

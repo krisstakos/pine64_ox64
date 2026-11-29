@@ -1,0 +1,72 @@
+From 9ed5dc9f2d3008c97c26ebf97566a8c68f968948 Mon Sep 17 00:00:00 2001
+From: ox64-dev <ox64-dev@example.invalid>
+Date: Sun, 29 Nov 2026 14:56:27 +0000
+Subject: [PATCH 21/22] fixup! iio: adc: add Bouffalo Lab BL808 GPADC driver
+
+Translate io-channel specifiers by hardware channel number, and have the
+temperature return -EAGAIN while a capture runs so a thermal zone keeps
+polling.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/iio/adc/bflb-gpadc.c | 24 +++++++++++++++++++++++-
+ 1 file changed, 23 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/iio/adc/bflb-gpadc.c b/drivers/iio/adc/bflb-gpadc.c
+index a548160df728..e8891c7d0701 100644
+--- a/drivers/iio/adc/bflb-gpadc.c
++++ b/drivers/iio/adc/bflb-gpadc.c
+@@ -32,6 +32,7 @@
+ #include <linux/clk.h>
+ #include <linux/delay.h>
+ #include <linux/dmaengine.h>
++#include <linux/fwnode.h>
+ #include <linux/io.h>
+ #include <linux/iopoll.h>
+ #include <linux/iio/buffer.h>
+@@ -266,8 +267,12 @@ static int bflb_gpadc_read_raw(struct iio_dev *indio_dev,
+ 	switch (mask) {
+ 	case IIO_CHAN_INFO_RAW:
+ 	case IIO_CHAN_INFO_PROCESSED:
++		/*
++		 * The temperature is back once the capture stops: -EAGAIN
++		 * keeps a thermal zone polling instead of giving up on it.
++		 */
+ 		if (!iio_device_claim_direct(indio_dev))
+-			return -EBUSY;
++			return chan->type == IIO_TEMP ? -EAGAIN : -EBUSY;
+ 		mutex_lock(&adc->lock);
+ 		if (mask == IIO_CHAN_INFO_RAW)
+ 			ret = bflb_gpadc_convert(adc, chan->channel, val);
+@@ -345,11 +350,28 @@ static int bflb_gpadc_read_label(struct iio_dev *indio_dev,
+ 	return sysfs_emit(label, "adc%d\n", chan->channel);
+ }
+ 
++/* consumers name a channel by its hardware number: 0-11, 14 temp, 18 vbat */
++static int bflb_gpadc_fwnode_xlate(struct iio_dev *indio_dev,
++				   const struct fwnode_reference_args *iiospec)
++{
++	unsigned int i;
++
++	if (iiospec->nargs != 1)
++		return -EINVAL;
++
++	for (i = 0; i < indio_dev->num_channels; i++)
++		if (indio_dev->channels[i].channel == iiospec->args[0])
++			return i;
++
++	return -EINVAL;
++}
++
+ static const struct iio_info bflb_gpadc_info = {
+ 	.read_raw = bflb_gpadc_read_raw,
+ 	.read_avail = bflb_gpadc_read_avail,
+ 	.write_raw = bflb_gpadc_write_raw,
+ 	.read_label = bflb_gpadc_read_label,
++	.fwnode_xlate = bflb_gpadc_fwnode_xlate,
+ };
+ 
+ /* the raw FIFO word: value in the low 16 bits, channel number above */
+-- 
+2.43.0
+
