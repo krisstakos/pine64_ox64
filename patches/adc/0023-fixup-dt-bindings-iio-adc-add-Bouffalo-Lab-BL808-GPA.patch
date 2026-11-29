@@ -1,0 +1,41 @@
+From a361f12e9be26a9056a105c4bf09973f97f9bd59 Mon Sep 17 00:00:00 2001
+From: ox64-dev <ox64-dev@example.invalid>
+Date: Sun, 29 Nov 2026 15:10:45 +0000
+Subject: [PATCH 23/25] fixup! dt-bindings: iio: adc: add Bouffalo Lab BL808
+ GPADC
+
+Add the optional interrupt, for FIFO overruns.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../devicetree/bindings/iio/adc/bflb,bl808-gpadc.yaml      | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/Documentation/devicetree/bindings/iio/adc/bflb,bl808-gpadc.yaml b/Documentation/devicetree/bindings/iio/adc/bflb,bl808-gpadc.yaml
+index 7d2f26b5c201..791525fcca09 100644
+--- a/Documentation/devicetree/bindings/iio/adc/bflb,bl808-gpadc.yaml
++++ b/Documentation/devicetree/bindings/iio/adc/bflb,bl808-gpadc.yaml
+@@ -45,6 +45,12 @@ properties:
+       - const: adc
+       - const: bus
+ 
++  interrupts:
++    maxItems: 1
++    description:
++      GPADC interrupt (GPADC_DMA in the vendor SDK), used for FIFO overruns
++      during buffered capture
++
+   dmas:
+     maxItems: 1
+     description: DMA request for the result FIFO, for buffered capture
+@@ -75,6 +81,7 @@ examples:
+         reg-names = "aon", "gpip", "trim";
+         clocks = <&glb_clk BL808_GLB_GPADC>, <&glb_clk BL808_GLB_GATE_GPIP>;
+         clock-names = "adc", "bus";
++        interrupts-extended = <&m0ic 25>;
+         dmas = <&dma0 22>;
+         dma-names = "rx";
+         #io-channel-cells = <1>;
+-- 
+2.43.0
+

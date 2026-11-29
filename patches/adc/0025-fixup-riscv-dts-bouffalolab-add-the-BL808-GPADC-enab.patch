@@ -1,0 +1,28 @@
+From d7a3e99d7bff645f2087a388626d91252266cee3 Mon Sep 17 00:00:00 2001
+From: ox64-dev <ox64-dev@example.invalid>
+Date: Sun, 29 Nov 2026 15:10:46 +0000
+Subject: [PATCH 25/25] fixup! riscv: dts: bouffalolab: add the BL808 GPADC,
+ enable it on Ox64
+
+The GPADC interrupt is MCU interrupt 25 (GPADC_DMA in the vendor SDK).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ arch/riscv/boot/dts/bouffalolab/bl808.dtsi | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/arch/riscv/boot/dts/bouffalolab/bl808.dtsi b/arch/riscv/boot/dts/bouffalolab/bl808.dtsi
+index 8f3865ab353f..2a037d29e97f 100644
+--- a/arch/riscv/boot/dts/bouffalolab/bl808.dtsi
++++ b/arch/riscv/boot/dts/bouffalolab/bl808.dtsi
+@@ -112,6 +112,7 @@ adc: adc@2000f90c {
+ 			clocks = <&glb_clk BL808_GLB_GPADC>,
+ 				 <&glb_clk BL808_GLB_GATE_GPIP>;
+ 			clock-names = "adc", "bus";
++			interrupts-extended = <&m0ic 25>;
+ 			dmas = <&dma0 22>;
+ 			dma-names = "rx";
+ 			#io-channel-cells = <1>;
+-- 
+2.43.0
+

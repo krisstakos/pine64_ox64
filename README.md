@@ -396,8 +396,7 @@ for the BL808 GPADC, based on the bl_mcu_sdk `bflb_adc.c` sequence.
   - Overrun: if the reader falls more than one buffer behind (no free DMA
     block), the 32-word FIFO fills (GPIP_CONFIG count 32, FIFO_FULL) and the
     scan keeps running, so words are dropped and the scan order slips, in 2
-    of 3 cases. The driver cannot see this (the IIO DMA buffer owns the
-    callbacks); adc-capture.py resyncs on the channel number and counts
+    of 3 cases. adc-capture.py resyncs on the channel number and counts
     slips. Seen with a memory-hungry reader on the 46 MB board (swap) and
     reproduced by stopping the reader for 7-16 s with the default 5 s buffer.
   - Soak: 90 s and 2 x 120 s at 9765 words/s, 3 channels, with 1000-byte
@@ -405,6 +404,16 @@ for the BL808 GPADC, based on the bl_mcu_sdk `bflb_adc.c` sequence.
     was seen once at the end of a 30 s capture early on; it did not come
     back in five later long runs, 150 enable/disable cycles or the overrun
     tests, and the cause is unknown (no oops, watchdog inactive).
+- Overrun counter (patches 0023-0025): `iio:device0/fifo_overruns`, reset
+  on every buffer enable, from the GPADC interrupt `interrupts-extended =
+  <&m0ic 25>` (GPADC_DMA_IRQn in the SDK). GPIP_CONFIG: FIFO_OVERRUN bit 5
+  latches only while OVERRUN_MASK bit 13 is clear; OVERRUN_CLR bit 9 is a
+  level, pulse it. The flag sets again for every dropped word while the
+  FIFO stays full, so the handler masks it and a 10 ms delayed work arms
+  it again once FIFO_FULL (bit 3) has cleared: one stall = one count, no
+  interrupt storm. Tested: stalls of 7-11 s each counted once (also the
+  ones that land aligned and show no slip), two stalls = 2, 60 s capture
+  with ping load = 0. ABI in Documentation/ABI/testing/sysfs-bus-iio-adc-bflb-gpadc.
 - Thermal zone (patches 0020-0022): `generic-adc-thermal` sensor node
   `chip_temp` (`io-channels = <&adc 14>`, in bl808.dtsi, enabled on Ox64)
   and zone `chip-thermal`, polled every 5 s, one critical trip at 110 °C
@@ -420,8 +429,8 @@ for the BL808 GPADC, based on the bl_mcu_sdk `bflb_adc.c` sequence.
     instead of backing off and disabling the zone after about 2 minutes of
     errors. Tested with a 150 s capture: zone still enabled afterwards, no
     "Temperature check failed".
-- Not done: interrupts (GPADC IRQ is M0 IRQ 25), an overrun counter,
-  differential mode.
+- Not done: differential mode; the GPADC's other interrupt sources
+  (ready, underrun, AON saturation) are unused.
 
 ## Clock consumers
 

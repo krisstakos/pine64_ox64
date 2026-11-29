@@ -1,0 +1,250 @@
+From 0650ac792b6ad281b38a6068da10ce445b7ec719 Mon Sep 17 00:00:00 2001
+From: ox64-dev <ox64-dev@example.invalid>
+Date: Sun, 29 Nov 2026 15:10:46 +0000
+Subject: [PATCH 24/25] fixup! iio: adc: add Bouffalo Lab BL808 GPADC driver
+
+Count FIFO overruns during buffered capture in fifo_overruns, from the
+GPADC interrupt. The interrupt is masked on the first overrun and armed
+again once the DMA has drained the FIFO, so a reader stall counts once.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../ABI/testing/sysfs-bus-iio-adc-bflb-gpadc  |  10 ++
+ drivers/iio/adc/bflb-gpadc.c                  | 125 +++++++++++++++++-
+ 2 files changed, 134 insertions(+), 1 deletion(-)
+ create mode 100644 Documentation/ABI/testing/sysfs-bus-iio-adc-bflb-gpadc
+
+diff --git a/Documentation/ABI/testing/sysfs-bus-iio-adc-bflb-gpadc b/Documentation/ABI/testing/sysfs-bus-iio-adc-bflb-gpadc
+new file mode 100644
+index 000000000000..7ddb45ae6a46
+--- /dev/null
++++ b/Documentation/ABI/testing/sysfs-bus-iio-adc-bflb-gpadc
+@@ -0,0 +1,10 @@
++What:		/sys/bus/iio/devices/iio:deviceX/fifo_overruns
++KernelVersion:	7.4
++Contact:	linux-iio@vger.kernel.org
++Description:
++		Number of times the GPADC result FIFO overflowed since the
++		buffer was last enabled. It overflows when the reader falls
++		so far behind that no DMA block is free; words are then lost
++		and the channel order in the buffer can slip, which the channel
++		number in each word shows. A stall of any length counts once.
++		Only present when the device has its interrupt.
+diff --git a/drivers/iio/adc/bflb-gpadc.c b/drivers/iio/adc/bflb-gpadc.c
+index e8891c7d0701..52868dc0ec5a 100644
+--- a/drivers/iio/adc/bflb-gpadc.c
++++ b/drivers/iio/adc/bflb-gpadc.c
+@@ -21,7 +21,8 @@
+  * 20 MHz clock the boot code sets up. When the reader falls behind and
+  * no DMA block is free, the 32-word FIFO fills and the scan keeps running,
+  * so words are dropped and the scan order can slip; the channel number in
+- * each word lets user space resynchronise.
++ * each word lets user space resynchronise. With the GPADC interrupt
++ * wired up, fifo_overruns counts these stalls since the buffer was enabled.
+  *
+  * The ADC and bus clocks are optional: without them the driver relies on
+  * the boot code having enabled them.
+@@ -31,19 +32,24 @@
+ #include <linux/bitops.h>
+ #include <linux/clk.h>
+ #include <linux/delay.h>
++#include <linux/devm-helpers.h>
+ #include <linux/dmaengine.h>
+ #include <linux/fwnode.h>
++#include <linux/interrupt.h>
+ #include <linux/io.h>
+ #include <linux/iopoll.h>
+ #include <linux/iio/buffer.h>
+ #include <linux/iio/buffer-dmaengine.h>
+ #include <linux/iio/iio.h>
++#include <linux/iio/sysfs.h>
+ #include <linux/math.h>
+ #include <linux/math64.h>
+ #include <linux/mod_devicetable.h>
+ #include <linux/module.h>
+ #include <linux/mutex.h>
+ #include <linux/platform_device.h>
++#include <linux/spinlock.h>
++#include <linux/workqueue.h>
+ 
+ /* AON block, relative to its gpadc_reg_cmd register */
+ #define GPADC_CMD		0x00
+@@ -102,6 +108,8 @@
+ #define GPIP_CONFIG		0x00
+ #define  GPIP_DMA_EN		BIT(0)
+ #define  GPIP_FIFO_CLR		BIT(1)
++#define  GPIP_FIFO_FULL		BIT(3)
++#define  GPIP_OVERRUN		BIT(5)	/* latches only while unmasked */
+ #define  GPIP_RDY_CLR		BIT(8)
+ #define  GPIP_OVERRUN_CLR	BIT(9)
+ #define  GPIP_UNDERRUN_CLR	BIT(10)
+@@ -146,6 +154,11 @@ struct bflb_gpadc {
+ 	unsigned long clk_rate;	/* ADC clock, before CLK_DIV */
+ 	unsigned int clk_div;	/* CLK_DIV field value */
+ 	int freq_avail[GPADC_CLK_DIV_32 - GPADC_CLK_DIV_8 + 1];
++	int irq;		/* FIFO overrun interrupt, optional */
++	spinlock_t gpip_lock;	/* GPIP_CONFIG updates while capturing */
++	bool capturing;		/* under gpip_lock */
++	unsigned int overruns;	/* since the buffer was enabled */
++	struct delayed_work rearm;
+ };
+ 
+ /* CLK_DIV field value to divider ratio */
+@@ -366,7 +379,36 @@ static int bflb_gpadc_fwnode_xlate(struct iio_dev *indio_dev,
+ 	return -EINVAL;
+ }
+ 
++static ssize_t fifo_overruns_show(struct device *dev,
++				  struct device_attribute *attr, char *buf)
++{
++	struct bflb_gpadc *adc = iio_priv(dev_to_iio_dev(dev));
++
++	return sysfs_emit(buf, "%u\n", READ_ONCE(adc->overruns));
++}
++
++static IIO_DEVICE_ATTR_RO(fifo_overruns, 0);
++
++static struct attribute *bflb_gpadc_attrs[] = {
++	&iio_dev_attr_fifo_overruns.dev_attr.attr,
++	NULL
++};
++
++static umode_t bflb_gpadc_attr_visible(struct kobject *kobj,
++				       struct attribute *attr, int n)
++{
++	struct bflb_gpadc *adc = iio_priv(dev_to_iio_dev(kobj_to_dev(kobj)));
++
++	return adc->irq > 0 ? attr->mode : 0;
++}
++
++static const struct attribute_group bflb_gpadc_attr_group = {
++	.attrs = bflb_gpadc_attrs,
++	.is_visible = bflb_gpadc_attr_visible,
++};
++
+ static const struct iio_info bflb_gpadc_info = {
++	.attrs = &bflb_gpadc_attr_group,
+ 	.read_raw = bflb_gpadc_read_raw,
+ 	.read_avail = bflb_gpadc_read_avail,
+ 	.write_raw = bflb_gpadc_write_raw,
+@@ -423,6 +465,58 @@ static const struct iio_chan_spec bflb_gpadc_channels[] = {
+ 	},
+ };
+ 
++/*
++ * The overrun flag sets again for every word dropped while the FIFO stays
++ * full, so the interrupt is masked on the first one and armed again once
++ * the DMA has drained the FIFO: a reader stall counts as one overrun.
++ */
++#define GPADC_REARM_POLL	msecs_to_jiffies(10)
++
++static void bflb_gpadc_overrun_arm(struct bflb_gpadc *adc, bool arm)
++{
++	void __iomem *reg = adc->gpip + GPIP_CONFIG;
++	u32 cfg = readl(reg) | GPIP_OVERRUN_MASK;
++
++	writel(cfg | GPIP_OVERRUN_CLR, reg);
++	writel(cfg, reg);
++	if (arm)
++		writel(cfg & ~GPIP_OVERRUN_MASK, reg);
++}
++
++static irqreturn_t bflb_gpadc_irq(int irq, void *data)
++{
++	struct bflb_gpadc *adc = data;
++
++	if (!(readl(adc->gpip + GPIP_CONFIG) & GPIP_OVERRUN))
++		return IRQ_NONE;
++
++	spin_lock(&adc->gpip_lock);
++	bflb_gpadc_overrun_arm(adc, false);
++	if (adc->capturing) {
++		adc->overruns++;
++		schedule_delayed_work(&adc->rearm, GPADC_REARM_POLL);
++	}
++	spin_unlock(&adc->gpip_lock);
++
++	return IRQ_HANDLED;
++}
++
++static void bflb_gpadc_rearm(struct work_struct *work)
++{
++	struct bflb_gpadc *adc = container_of(to_delayed_work(work),
++					      struct bflb_gpadc, rearm);
++	unsigned long flags;
++
++	spin_lock_irqsave(&adc->gpip_lock, flags);
++	if (adc->capturing) {
++		if (readl(adc->gpip + GPIP_CONFIG) & GPIP_FIFO_FULL)
++			schedule_delayed_work(&adc->rearm, GPADC_REARM_POLL);
++		else
++			bflb_gpadc_overrun_arm(adc, true);
++	}
++	spin_unlock_irqrestore(&adc->gpip_lock, flags);
++}
++
+ static int bflb_gpadc_buffer_postenable(struct iio_dev *indio_dev)
+ {
+ 	struct bflb_gpadc *adc = iio_priv(indio_dev);
+@@ -460,8 +554,14 @@ static int bflb_gpadc_buffer_postenable(struct iio_dev *indio_dev)
+ 			  FIELD_PREP(GPADC_SCAN_LENGTH, n - 1));
+ 
+ 	/* a DMA request for every result word */
++	spin_lock_irq(&adc->gpip_lock);
+ 	bflb_gpadc_update(adc->gpip + GPIP_CONFIG, GPIP_FIFO_THL, GPIP_FIFO_CLR);
+ 	bflb_gpadc_update(adc->gpip + GPIP_CONFIG, GPIP_FIFO_CLR, GPIP_DMA_EN);
++	adc->overruns = 0;
++	adc->capturing = true;
++	if (adc->irq > 0)
++		bflb_gpadc_overrun_arm(adc, true);
++	spin_unlock_irq(&adc->gpip_lock);
+ 
+ 	bflb_gpadc_update(adc->aon + GPADC_CMD, GPADC_CONV_START, 0);
+ 	fsleep(100);
+@@ -475,6 +575,14 @@ static int bflb_gpadc_buffer_predisable(struct iio_dev *indio_dev)
+ {
+ 	struct bflb_gpadc *adc = iio_priv(indio_dev);
+ 
++	spin_lock_irq(&adc->gpip_lock);
++	adc->capturing = false;
++	bflb_gpadc_overrun_arm(adc, false);
++	spin_unlock_irq(&adc->gpip_lock);
++	if (adc->irq > 0)
++		synchronize_irq(adc->irq);
++	cancel_delayed_work_sync(&adc->rearm);
++
+ 	mutex_lock(&adc->lock);
+ 	bflb_gpadc_update(adc->aon + GPADC_CMD, GPADC_CONV_START, 0);
+ 	writel(adc->saved_cfg1, adc->aon + GPADC_CONFIG1);
+@@ -641,6 +749,10 @@ static int bflb_gpadc_probe(struct platform_device *pdev)
+ 		adc->freq_avail[i] = bflb_gpadc_freq(adc, GPADC_CLK_DIV_32 - i);
+ 
+ 	ret = devm_mutex_init(dev, &adc->lock);
++	if (ret)
++		return ret;
++	spin_lock_init(&adc->gpip_lock);
++	ret = devm_delayed_work_autocancel(dev, &adc->rearm, bflb_gpadc_rearm);
+ 	if (ret)
+ 		return ret;
+ 
+@@ -660,6 +772,17 @@ static int bflb_gpadc_probe(struct platform_device *pdev)
+ 	if (ret)
+ 		return ret;
+ 
++	/* the FIFO overrun interrupt only feeds the fifo_overruns counter */
++	adc->irq = platform_get_irq_optional(pdev, 0);
++	if (adc->irq == -EPROBE_DEFER)
++		return adc->irq;
++	if (adc->irq > 0) {
++		ret = devm_request_irq(dev, adc->irq, bflb_gpadc_irq, 0,
++				       dev_name(dev), adc);
++		if (ret)
++			return ret;
++	}
++
+ 	return devm_iio_device_register(dev, indio_dev);
+ }
+ 
+-- 
+2.43.0
+

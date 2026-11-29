@@ -6,7 +6,8 @@
 # and checks that the channel number in every word follows the scan order.
 # If the reader falls more than one buffer behind, the GPADC FIFO overruns and
 # drops words, so the scan order slips. The words are then sorted by their
-# channel number (bits 25:21) and each slip is counted as an overrun; LEN sets
+# channel number (bits 25:21) and each slip is counted; the driver's
+# fifo_overruns count (from the GPADC interrupt) is shown too. LEN sets
 # the buffer length in scans (default 16384, about 5 s at 3 scans of 9.77 k).
 # With -o FILE it also writes the samples (mV) as CSV.
 import array, glob, os, sys, time
@@ -50,6 +51,8 @@ dt = time.monotonic() - first[0]
 rate_words = (len(data) - first[1]) / 4 / dt
 w(f'{buf}/enable', 0)
 os.close(fd)
+# the driver's FIFO overrun count for this capture (needs the GPADC IRQ)
+kovr = int(r(f'{dev}/fifo_overruns')) if os.path.exists(f'{dev}/fifo_overruns') else None
 
 # 4 bytes a word: long captures must fit in the board's ~46 MB
 words = array.array('I', data[:len(data) // 4 * 4])
@@ -78,8 +81,12 @@ if os.environ.get('DUMP'):
     print(' '.join(f'{x:08x}' for x in words[:int(os.environ['DUMP'])]))
     print('last', ' '.join(f'{x:08x}' for x in words[-int(os.environ['DUMP']):]))
 print(f'{len(words)} words, {rate_words / 1e3:.2f} k words/s = '
-      f'{rate_words / n / 1e3:.2f} k scans/s, overruns (order slips): {slips}, stray words: {stray}')
-ok = slips == 0 and stray == 0 and len(words) > n
+      f'{rate_words / n / 1e3:.2f} k scans/s, order slips: {slips}, stray words: {stray}, '
+      f'FIFO overruns: {"n/a" if kovr is None else kovr}')
+# an overrun slips the order in 2 of 3 cases: slips without one are a bug
+ok = slips == 0 and stray == 0 and not kovr and len(words) > n
+if kovr is not None and slips > kovr:
+    print(f'FAIL: {slips} order slips but only {kovr} FIFO overruns')
 for k, c in enumerate(order):
     v = array.array('H', (x & 0xffff for x in lanes[k]))
     if v:
