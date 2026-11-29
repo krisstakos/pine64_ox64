@@ -1,0 +1,28 @@
+From 3b82e5df450d8306c1cd4efbe5464c455045ff2a Mon Sep 17 00:00:00 2001
+From: ox64-dev <ox64-dev@example.invalid>
+Date: Sun, 29 Nov 2026 12:52:05 +0000
+Subject: [PATCH 4/4] fixup! iio: adc: add Bouffalo Lab BL808 GPADC driver
+
+Sleep instead of busy-waiting between the conversion start edges.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/iio/adc/bflb-gpadc.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/drivers/iio/adc/bflb-gpadc.c b/drivers/iio/adc/bflb-gpadc.c
+index 2530267f8715..6616098a9d97 100644
+--- a/drivers/iio/adc/bflb-gpadc.c
++++ b/drivers/iio/adc/bflb-gpadc.c
+@@ -112,7 +112,7 @@ static int bflb_gpadc_convert(struct bflb_gpadc *adc, unsigned int chan,
+ 
+ 	/* a conversion starts on the rising edge of CONV_START */
+ 	bflb_gpadc_update(adc->aon + GPADC_CMD, GPADC_CONV_START, 0);
+-	udelay(100);
++	fsleep(100);
+ 	bflb_gpadc_update(adc->aon + GPADC_CMD, 0, GPADC_CONV_START);
+ 
+ 	ret = readl_poll_timeout(adc->gpip + GPIP_CONFIG, cfg,
+-- 
+2.43.0
+

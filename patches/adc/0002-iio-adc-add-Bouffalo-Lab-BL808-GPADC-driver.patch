@@ -1,0 +1,386 @@
+From b0d0712a745e52366e1bb0d007296422d32d9cd1 Mon Sep 17 00:00:00 2001
+From: ox64-dev <ox64-dev@example.invalid>
+Date: Sun, 29 Nov 2026 12:44:50 +0000
+Subject: [PATCH 2/4] iio: adc: add Bouffalo Lab BL808 GPADC driver
+
+Add a polled driver for the BL808 general purpose ADC. Each read does
+one single-ended 16-bit conversion against ground with the 3.2 V
+reference, set up as the vendor SDK does. The efuse gain trim is folded
+into the scale, and the battery channel reports the battery voltage
+rather than half of it.
+
+The control register is written from its reset value: the vendor init
+only does read-modify-write, so stale mic and sensor-test bits route
+a test signal to the converter and every channel reads full scale.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/iio/adc/Kconfig      |  11 ++
+ drivers/iio/adc/Makefile     |   1 +
+ drivers/iio/adc/bflb-gpadc.c | 320 +++++++++++++++++++++++++++++++++++
+ 3 files changed, 332 insertions(+)
+ create mode 100644 drivers/iio/adc/bflb-gpadc.c
+
+diff --git a/drivers/iio/adc/Kconfig b/drivers/iio/adc/Kconfig
+index a802d8ee4dd9..b0b2ff28f992 100644
+--- a/drivers/iio/adc/Kconfig
++++ b/drivers/iio/adc/Kconfig
+@@ -702,6 +702,17 @@ config AXP288_ADC
+ 	  To compile this driver as a module, choose M here: the module will be
+ 	  called axp288_adc.
+ 
++config BFLB_GPADC
++	tristate "Bouffalo Lab BL808 GPADC driver"
++	depends on ARCH_BOUFFALOLAB || COMPILE_TEST
++	depends on HAS_IOMEM
++	help
++	  Say yes here to build support for the general purpose ADC of the
++	  Bouffalo Lab BL808: 12 external channels and the battery voltage.
++
++	  To compile this driver as a module, choose M here: the module will be
++	  called bflb-gpadc.
++
+ config BCM_IPROC_ADC
+ 	tristate "Broadcom IPROC ADC driver"
+ 	depends on (ARCH_BCM_IPROC && OF) || COMPILE_TEST
+diff --git a/drivers/iio/adc/Makefile b/drivers/iio/adc/Makefile
+index 9e82c21dbd37..1df785f0185b 100644
+--- a/drivers/iio/adc/Makefile
++++ b/drivers/iio/adc/Makefile
+@@ -60,6 +60,7 @@ obj-$(CONFIG_AXIADO_SARADC) += axiado_saradc.o
+ obj-$(CONFIG_AXP20X_ADC) += axp20x_adc.o
+ obj-$(CONFIG_AXP288_ADC) += axp288_adc.o
+ obj-$(CONFIG_BCM_IPROC_ADC) += bcm_iproc_adc.o
++obj-$(CONFIG_BFLB_GPADC) += bflb-gpadc.o
+ obj-$(CONFIG_BERLIN2_ADC) += berlin2-adc.o
+ obj-$(CONFIG_CC10001_ADC) += cc10001_adc.o
+ obj-$(CONFIG_CPCAP_ADC) += cpcap-adc.o
+diff --git a/drivers/iio/adc/bflb-gpadc.c b/drivers/iio/adc/bflb-gpadc.c
+new file mode 100644
+index 000000000000..2530267f8715
+--- /dev/null
++++ b/drivers/iio/adc/bflb-gpadc.c
+@@ -0,0 +1,320 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Bouffalo Lab BL808 general purpose ADC (GPADC).
++ *
++ * The converter's control registers sit in the always-on (AON) block and
++ * its result FIFO in the GPIP block. Each read does one single-ended
++ * conversion against ground in 16-bit mode with the 3.2 V reference.
++ * The factory gain trim comes from an efuse word.
++ *
++ * The ADC clock (GLB_ADC_CFG0) is left as the boot code sets it up.
++ */
++
++#include <linux/bitfield.h>
++#include <linux/bitops.h>
++#include <linux/delay.h>
++#include <linux/io.h>
++#include <linux/iopoll.h>
++#include <linux/iio/iio.h>
++#include <linux/mod_devicetable.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/platform_device.h>
++
++/* AON block, relative to its gpadc_reg_cmd register */
++#define GPADC_CMD		0x00
++#define  GPADC_GLOBAL_EN	BIT(0)
++#define  GPADC_CONV_START	BIT(1)
++#define  GPADC_SOFT_RST		BIT(2)
++#define  GPADC_NEG_SEL		GENMASK(7, 3)
++#define  GPADC_POS_SEL		GENMASK(12, 8)
++#define  GPADC_NEG_GND		BIT(13)
++#define  GPADC_MIC2_DIFF	BIT(19)
++#define GPADC_CONFIG1		0x04
++#define  GPADC_RES_SEL		GENMASK(4, 2)
++#define  GPADC_RES_16BIT	4
++#define  GPADC_CLK_DIV		GENMASK(20, 18)
++#define  GPADC_CLK_DIV_32	7
++#define  GPADC_V11_SEL		GENMASK(28, 27)
++#define  GPADC_V18_SEL		GENMASK(30, 29)
++#define GPADC_CONFIG2		0x08
++#define  GPADC_VBAT_EN		BIT(4)
++#define  GPADC_PGA_VCM		GENMASK(8, 7)
++#define  GPADC_PGA_OS_CAL	GENMASK(12, 9)
++#define  GPADC_PGA_EN		BIT(13)
++#define  GPADC_CHOP_MODE	GENMASK(16, 15)
++#define  GPADC_PGA2_GAIN	GENMASK(24, 22)
++#define  GPADC_PGA1_GAIN	GENMASK(27, 25)
++#define  GPADC_DLY_SEL		GENMASK(30, 28)
++#define GPADC_ISR		0x20
++#define  GPADC_NEG_SATUR_MASK	BIT(8)
++#define  GPADC_POS_SATUR_MASK	BIT(9)
++#define GPADC_DEFINE		0x2c
++#define  GPADC_OS_CAL_DATA	GENMASK(15, 0)
++
++/* GPIP block */
++#define GPIP_CONFIG		0x00
++#define  GPIP_DMA_EN		BIT(0)
++#define  GPIP_FIFO_CLR		BIT(1)
++#define  GPIP_RDY_CLR		BIT(8)
++#define  GPIP_OVERRUN_CLR	BIT(9)
++#define  GPIP_UNDERRUN_CLR	BIT(10)
++#define  GPIP_RDY_MASK		BIT(12)
++#define  GPIP_OVERRUN_MASK	BIT(13)
++#define  GPIP_UNDERRUN_MASK	BIT(14)
++#define  GPIP_FIFO_COUNT	GENMASK(21, 16)
++#define  GPIP_FIFO_THL		GENMASK(23, 22)
++#define GPIP_DATA		0x04
++#define  GPIP_DATA_VALUE	GENMASK(15, 0)
++#define  GPIP_DATA_CHAN		GENMASK(25, 21)
++
++/* efuse word with the gain trim */
++#define TRIM_EN			BIT(27)
++#define TRIM_PARITY		BIT(26)
++#define TRIM_VALUE		GENMASK(25, 14)
++
++#define GPADC_CHAN_VBAT_HALF	18
++#define GPADC_CHAN_GND		23
++
++/* gpadc_reg_cmd after reset: both inputs on channel 15, nothing enabled */
++#define GPADC_CMD_RESET		0xf78
++
++#define GPADC_REF_MV		3200
++#define GPADC_TRIM_ONE		2048	/* gain 1.0 in trim units */
++
++struct bflb_gpadc {
++	void __iomem *aon;
++	void __iomem *gpip;
++	struct mutex lock;	/* one conversion at a time */
++	int gain;		/* gain in 1/2048 units, from the trim */
++};
++
++static void bflb_gpadc_update(void __iomem *reg, u32 mask, u32 val)
++{
++	writel((readl(reg) & ~mask) | val, reg);
++}
++
++static int bflb_gpadc_convert(struct bflb_gpadc *adc, unsigned int chan,
++			      int *val)
++{
++	u32 cfg, data;
++	int ret;
++
++	if (chan == GPADC_CHAN_VBAT_HALF)
++		bflb_gpadc_update(adc->aon + GPADC_CONFIG2, 0, GPADC_VBAT_EN);
++
++	bflb_gpadc_update(adc->aon + GPADC_CMD, GPADC_POS_SEL | GPADC_NEG_SEL,
++			  FIELD_PREP(GPADC_POS_SEL, chan) |
++			  FIELD_PREP(GPADC_NEG_SEL, GPADC_CHAN_GND));
++
++	bflb_gpadc_update(adc->gpip + GPIP_CONFIG, 0, GPIP_FIFO_CLR);
++	bflb_gpadc_update(adc->gpip + GPIP_CONFIG, GPIP_FIFO_CLR, 0);
++
++	/* a conversion starts on the rising edge of CONV_START */
++	bflb_gpadc_update(adc->aon + GPADC_CMD, GPADC_CONV_START, 0);
++	udelay(100);
++	bflb_gpadc_update(adc->aon + GPADC_CMD, 0, GPADC_CONV_START);
++
++	ret = readl_poll_timeout(adc->gpip + GPIP_CONFIG, cfg,
++				 FIELD_GET(GPIP_FIFO_COUNT, cfg), 20,
++				 100 * USEC_PER_MSEC);
++	data = readl(adc->gpip + GPIP_DATA);
++
++	bflb_gpadc_update(adc->aon + GPADC_CMD, GPADC_CONV_START, 0);
++	if (chan == GPADC_CHAN_VBAT_HALF)
++		bflb_gpadc_update(adc->aon + GPADC_CONFIG2, GPADC_VBAT_EN, 0);
++
++	if (ret)
++		return ret;
++	if (FIELD_GET(GPIP_DATA_CHAN, data) != chan)
++		return -EIO;
++
++	*val = FIELD_GET(GPIP_DATA_VALUE, data);
++	return 0;
++}
++
++static int bflb_gpadc_read_raw(struct iio_dev *indio_dev,
++			       struct iio_chan_spec const *chan,
++			       int *val, int *val2, long mask)
++{
++	struct bflb_gpadc *adc = iio_priv(indio_dev);
++	int ret;
++
++	switch (mask) {
++	case IIO_CHAN_INFO_RAW:
++		mutex_lock(&adc->lock);
++		ret = bflb_gpadc_convert(adc, chan->channel, val);
++		mutex_unlock(&adc->lock);
++		return ret ? ret : IIO_VAL_INT;
++	case IIO_CHAN_INFO_SCALE:
++		/* mV per LSB: 3200 / 65536 / gain, the trim folded in */
++		*val = GPADC_REF_MV * GPADC_TRIM_ONE / 65536;
++		if (chan->channel == GPADC_CHAN_VBAT_HALF)
++			*val *= 2;	/* report the battery voltage itself */
++		*val2 = adc->gain;
++		return IIO_VAL_FRACTIONAL;
++	default:
++		return -EINVAL;
++	}
++}
++
++static int bflb_gpadc_read_label(struct iio_dev *indio_dev,
++				 struct iio_chan_spec const *chan, char *label)
++{
++	if (chan->channel == GPADC_CHAN_VBAT_HALF)
++		return sysfs_emit(label, "vbat\n");
++	return sysfs_emit(label, "adc%d\n", chan->channel);
++}
++
++static const struct iio_info bflb_gpadc_info = {
++	.read_raw = bflb_gpadc_read_raw,
++	.read_label = bflb_gpadc_read_label,
++};
++
++#define BFLB_GPADC_CHAN(_ch) {					\
++	.type = IIO_VOLTAGE,					\
++	.indexed = 1,						\
++	.channel = (_ch),					\
++	.info_mask_separate = BIT(IIO_CHAN_INFO_RAW),		\
++	.info_mask_shared_by_type = BIT(IIO_CHAN_INFO_SCALE),	\
++}
++
++static const struct iio_chan_spec bflb_gpadc_channels[] = {
++	BFLB_GPADC_CHAN(0), BFLB_GPADC_CHAN(1), BFLB_GPADC_CHAN(2),
++	BFLB_GPADC_CHAN(3), BFLB_GPADC_CHAN(4), BFLB_GPADC_CHAN(5),
++	BFLB_GPADC_CHAN(6), BFLB_GPADC_CHAN(7), BFLB_GPADC_CHAN(8),
++	BFLB_GPADC_CHAN(9), BFLB_GPADC_CHAN(10), BFLB_GPADC_CHAN(11),
++	{
++		.type = IIO_VOLTAGE,
++		.indexed = 1,
++		.channel = GPADC_CHAN_VBAT_HALF,
++		.info_mask_separate = BIT(IIO_CHAN_INFO_RAW) |
++				      BIT(IIO_CHAN_INFO_SCALE),
++	},
++};
++
++static int bflb_gpadc_gain(struct platform_device *pdev)
++{
++	struct resource *res;
++	void __iomem *trim;
++	u32 word, value;
++
++	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "trim");
++	if (!res)
++		return GPADC_TRIM_ONE;
++	trim = devm_ioremap(&pdev->dev, res->start, resource_size(res));
++	if (!trim)
++		return GPADC_TRIM_ONE;
++
++	word = readl(trim);
++	value = FIELD_GET(TRIM_VALUE, word);
++	if (!(word & TRIM_EN) ||
++	    !!(word & TRIM_PARITY) != (hweight32(value) & 1)) {
++		dev_warn(&pdev->dev, "no valid gain trim, using 1.0\n");
++		return GPADC_TRIM_ONE;
++	}
++
++	/* 12-bit two's complement: gain = 1 - trim / 2048 */
++	return GPADC_TRIM_ONE - sign_extend32(value, 11);
++}
++
++static void bflb_gpadc_disable(void *data)
++{
++	struct bflb_gpadc *adc = data;
++
++	bflb_gpadc_update(adc->aon + GPADC_CMD, GPADC_GLOBAL_EN, 0);
++}
++
++static void bflb_gpadc_init(struct bflb_gpadc *adc)
++{
++	u32 irq_bits = GPIP_RDY_CLR | GPIP_OVERRUN_CLR | GPIP_UNDERRUN_CLR;
++
++	/* start from the reset value: the vendor code leaves bits behind */
++	writel(GPADC_CMD_RESET, adc->aon + GPADC_CMD);
++	bflb_gpadc_update(adc->aon + GPADC_CMD, 0, GPADC_GLOBAL_EN);
++	bflb_gpadc_update(adc->aon + GPADC_CMD, 0, GPADC_SOFT_RST);
++	udelay(1);
++	bflb_gpadc_update(adc->aon + GPADC_CMD, GPADC_SOFT_RST, 0);
++
++	/* polled: mask the interrupts, no DMA, empty FIFO */
++	bflb_gpadc_update(adc->gpip + GPIP_CONFIG,
++			  GPIP_FIFO_THL | GPIP_DMA_EN,
++			  GPIP_RDY_MASK | GPIP_OVERRUN_MASK |
++			  GPIP_UNDERRUN_MASK | irq_bits | GPIP_FIFO_CLR);
++	bflb_gpadc_update(adc->gpip + GPIP_CONFIG, irq_bits | GPIP_FIFO_CLR, 0);
++
++	/* values from the vendor SDK: 1.82 V / 1.1 V internal rails */
++	writel(FIELD_PREP(GPADC_V18_SEL, 2) | FIELD_PREP(GPADC_V11_SEL, 1) |
++	       FIELD_PREP(GPADC_CLK_DIV, GPADC_CLK_DIV_32) |
++	       FIELD_PREP(GPADC_RES_SEL, GPADC_RES_16BIT),
++	       adc->aon + GPADC_CONFIG1);
++	udelay(1);
++	/* PGA on at gain 1, Vref auto-zero and PGA chopping, 3.2 V range */
++	writel(FIELD_PREP(GPADC_DLY_SEL, 2) | FIELD_PREP(GPADC_CHOP_MODE, 2) |
++	       FIELD_PREP(GPADC_PGA1_GAIN, 1) | FIELD_PREP(GPADC_PGA2_GAIN, 1) |
++	       GPADC_PGA_EN | FIELD_PREP(GPADC_PGA_OS_CAL, 8) |
++	       FIELD_PREP(GPADC_PGA_VCM, 1),
++	       adc->aon + GPADC_CONFIG2);
++
++	bflb_gpadc_update(adc->aon + GPADC_CMD, 0,
++			  GPADC_MIC2_DIFF | GPADC_NEG_GND);
++	bflb_gpadc_update(adc->aon + GPADC_DEFINE, GPADC_OS_CAL_DATA, 0);
++	bflb_gpadc_update(adc->aon + GPADC_ISR, 0,
++			  GPADC_NEG_SATUR_MASK | GPADC_POS_SATUR_MASK);
++}
++
++static int bflb_gpadc_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct iio_dev *indio_dev;
++	struct bflb_gpadc *adc;
++	int ret;
++
++	indio_dev = devm_iio_device_alloc(dev, sizeof(*adc));
++	if (!indio_dev)
++		return -ENOMEM;
++	adc = iio_priv(indio_dev);
++
++	adc->aon = devm_platform_ioremap_resource_byname(pdev, "aon");
++	if (IS_ERR(adc->aon))
++		return PTR_ERR(adc->aon);
++	adc->gpip = devm_platform_ioremap_resource_byname(pdev, "gpip");
++	if (IS_ERR(adc->gpip))
++		return PTR_ERR(adc->gpip);
++
++	ret = devm_mutex_init(dev, &adc->lock);
++	if (ret)
++		return ret;
++
++	adc->gain = bflb_gpadc_gain(pdev);
++	bflb_gpadc_init(adc);
++	ret = devm_add_action_or_reset(dev, bflb_gpadc_disable, adc);
++	if (ret)
++		return ret;
++
++	indio_dev->name = "bl808-gpadc";
++	indio_dev->info = &bflb_gpadc_info;
++	indio_dev->modes = INDIO_DIRECT_MODE;
++	indio_dev->channels = bflb_gpadc_channels;
++	indio_dev->num_channels = ARRAY_SIZE(bflb_gpadc_channels);
++
++	return devm_iio_device_register(dev, indio_dev);
++}
++
++static const struct of_device_id bflb_gpadc_of_match[] = {
++	{ .compatible = "bflb,bl808-gpadc" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, bflb_gpadc_of_match);
++
++static struct platform_driver bflb_gpadc_driver = {
++	.probe = bflb_gpadc_probe,
++	.driver = {
++		.name = "bflb-gpadc",
++		.of_match_table = bflb_gpadc_of_match,
++	},
++};
++module_platform_driver(bflb_gpadc_driver);
++
++MODULE_DESCRIPTION("Bouffalo Lab BL808 GPADC driver");
++MODULE_LICENSE("GPL");
+-- 
+2.43.0
+
