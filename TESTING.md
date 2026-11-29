@@ -85,6 +85,7 @@ one build directory.
 | `reboot`: the board comes back to the login prompt on its own (about 40 s with Wi-Fi), and anything written before the reboot is still there afterwards | `reboot-bflb` + `firmware-m0-loader` |
 | `dmesg \| grep bflb-wdt` shows "timeout 30 s (max 511 s)"; `python3 wdt-test.py feed` keeps the board up and stops cleanly; `python3 wdt-test.py starve` resets it, and after the reboot dmesg adds "last reset was the watchdog" | `wdt-bflb` + `firmware-m0-loader` |
 | `python3 adc-selftest.py` (leave pin 34 unconnected): vbat about 3.2 V, chip temperature 15-95 °C, ADC9 about 0 V / 3.1 V with GPIO18 driven low / high. `python3 adc-selftest.py 11 3` does the same for pin 29 | `adc-bflb` |
+| Buffered capture, pin 34 unconnected: `python3 adc-stream-test.py` (scan order, every rate within 2 %, a 100 Hz / 25 % PWM on GPIO18 recovered from the samples); `python3 adc-capture.py 30 3 9 18` reports 0 overruns | `adc-bflb` + `dma-bflb` |
 | Host mode: plug a USB stick in (via an OTG adapter/powered hub); `dmesg` shows "new high-speed USB device", `/dev/sda` appears | `usb-bflb` |
 | `dmesg \| grep -i dma` shows the 2000c000.dma-controller probing; `ls /sys/class/dma/` lists dma0chan0..7 | `dma-bflb` |
 | With the test overlay from the I2S notes: `aplay -l` lists the card; BCLK/FS toggle on a scope during `speaker-test` | `i2s-bflb` (+ `dma-bflb`) |

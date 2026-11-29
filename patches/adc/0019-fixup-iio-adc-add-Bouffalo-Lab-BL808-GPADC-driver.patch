@@ -1,0 +1,31 @@
+From cc6548b951be137a9275b4c49ee8c0a3998fb269 Mon Sep 17 00:00:00 2001
+From: ox64-dev <ox64-dev@example.invalid>
+Date: Sun, 29 Nov 2026 14:51:13 +0000
+Subject: [PATCH 19/19] fixup! iio: adc: add Bouffalo Lab BL808 GPADC driver
+
+Note the FIFO overrun behaviour of the buffered capture.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/iio/adc/bflb-gpadc.c | 5 ++++-
+ 1 file changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/iio/adc/bflb-gpadc.c b/drivers/iio/adc/bflb-gpadc.c
+index 3cc61cfad163..a548160df728 100644
+--- a/drivers/iio/adc/bflb-gpadc.c
++++ b/drivers/iio/adc/bflb-gpadc.c
+@@ -18,7 +18,10 @@
+  * number in [25:21]) from the FIFO to memory. The scan runs at
+  * sampling_frequency words per second, shared by the channels in it: the
+  * 16-bit mode takes 256 ADC clocks a word, 2.4 to 9.8 k words/s from the
+- * 20 MHz clock the boot code sets up.
++ * 20 MHz clock the boot code sets up. When the reader falls behind and
++ * no DMA block is free, the 32-word FIFO fills and the scan keeps running,
++ * so words are dropped and the scan order can slip; the channel number in
++ * each word lets user space resynchronise.
+  *
+  * The ADC and bus clocks are optional: without them the driver relies on
+  * the boot code having enabled them.
+-- 
+2.43.0
+

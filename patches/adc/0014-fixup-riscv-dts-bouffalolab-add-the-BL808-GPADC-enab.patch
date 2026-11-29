@@ -1,0 +1,29 @@
+From 5bf3ca703645fe6602f3f97f7bc77507e5be199d Mon Sep 17 00:00:00 2001
+From: ox64-dev <ox64-dev@example.invalid>
+Date: Sun, 29 Nov 2026 13:22:22 +0000
+Subject: [PATCH 14/19] fixup! riscv: dts: bouffalolab: add the BL808 GPADC,
+ enable it on Ox64
+
+Give the GPADC its DMA request (22 on DMA0).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ arch/riscv/boot/dts/bouffalolab/bl808.dtsi | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/arch/riscv/boot/dts/bouffalolab/bl808.dtsi b/arch/riscv/boot/dts/bouffalolab/bl808.dtsi
+index 4270e3532e96..6bdbb02e54e0 100644
+--- a/arch/riscv/boot/dts/bouffalolab/bl808.dtsi
++++ b/arch/riscv/boot/dts/bouffalolab/bl808.dtsi
+@@ -112,6 +112,8 @@ adc: adc@2000f90c {
+ 			clocks = <&glb_clk BL808_GLB_GPADC>,
+ 				 <&glb_clk BL808_GLB_GATE_GPIP>;
+ 			clock-names = "adc", "bus";
++			dmas = <&dma0 22>;
++			dma-names = "rx";
+ 			#io-channel-cells = <1>;
+ 			status = "disabled";
+ 		};
+-- 
+2.43.0
+

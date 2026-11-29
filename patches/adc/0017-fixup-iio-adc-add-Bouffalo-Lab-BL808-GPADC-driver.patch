@@ -1,0 +1,203 @@
+From ed8037ab495feb2838ec6e5dbf61b8a1091a0de3 Mon Sep 17 00:00:00 2001
+From: ox64-dev <ox64-dev@example.invalid>
+Date: Sun, 29 Nov 2026 14:09:44 +0000
+Subject: [PATCH 17/19] fixup! iio: adc: add Bouffalo Lab BL808 GPADC driver
+
+Make the sample rate selectable through sampling_frequency (clock
+divider /8 to /32).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/iio/adc/bflb-gpadc.c | 90 ++++++++++++++++++++++++++++++++++--
+ 1 file changed, 87 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/iio/adc/bflb-gpadc.c b/drivers/iio/adc/bflb-gpadc.c
+index ace04fa2bbeb..3cc61cfad163 100644
+--- a/drivers/iio/adc/bflb-gpadc.c
++++ b/drivers/iio/adc/bflb-gpadc.c
+@@ -15,7 +15,10 @@
+  * With a DMA channel, the voltage channels can also be captured into an
+  * IIO buffer: the ADC then runs in continuous scan mode and the DMA
+  * controller moves each 32-bit result word (value in [15:0], channel
+- * number in [25:21]) from the FIFO to memory.
++ * number in [25:21]) from the FIFO to memory. The scan runs at
++ * sampling_frequency words per second, shared by the channels in it: the
++ * 16-bit mode takes 256 ADC clocks a word, 2.4 to 9.8 k words/s from the
++ * 20 MHz clock the boot code sets up.
+  *
+  * The ADC and bus clocks are optional: without them the driver relies on
+  * the boot code having enabled them.
+@@ -59,6 +62,7 @@
+ #define  GPADC_CLK_DIV		GENMASK(20, 18)
+ #define  GPADC_SCAN_LENGTH	GENMASK(24, 21)
+ #define  GPADC_SCAN_EN		BIT(25)
++#define  GPADC_CLK_DIV_8	2	/* fastest divider that captures reliably */
+ #define  GPADC_CLK_DIV_32	7
+ #define  GPADC_DITHER_EN	BIT(26)
+ #define  GPADC_V11_SEL		GENMASK(28, 27)
+@@ -123,6 +127,8 @@
+ 
+ #define GPADC_REF_MV		3200
+ #define GPADC_TRIM_ONE		2048	/* gain 1.0 in trim units */
++#define GPADC_CLK_RATE_DEFAULT	20000000	/* XCLK / 2, as the boot code sets */
++#define GPADC_CLKS_PER_SAMPLE	256	/* 16-bit mode, measured */
+ #define TSEN_OFFSET_DEFAULT	2042	/* vendor SDK value for an unset efuse */
+ #define TSEN_SAMPLES		4
+ 
+@@ -133,8 +139,19 @@ struct bflb_gpadc {
+ 	int gain;		/* gain in 1/2048 units, from the trim */
+ 	int tsen_offset;	/* sensor offset in LSBs, from the efuse */
+ 	u32 saved_cfg1;		/* single-conversion setup while scanning */
++	unsigned long clk_rate;	/* ADC clock, before CLK_DIV */
++	unsigned int clk_div;	/* CLK_DIV field value */
++	int freq_avail[GPADC_CLK_DIV_32 - GPADC_CLK_DIV_8 + 1];
+ };
+ 
++/* CLK_DIV field value to divider ratio */
++static const u8 bflb_gpadc_div_ratio[] = { 1, 4, 8, 12, 16, 20, 24, 32 };
++
++static int bflb_gpadc_freq(struct bflb_gpadc *adc, unsigned int div)
++{
++	return adc->clk_rate / (bflb_gpadc_div_ratio[div] * GPADC_CLKS_PER_SAMPLE);
++}
++
+ static void bflb_gpadc_update(void __iomem *reg, u32 mask, u32 val)
+ {
+ 	writel((readl(reg) & ~mask) | val, reg);
+@@ -256,6 +273,9 @@ static int bflb_gpadc_read_raw(struct iio_dev *indio_dev,
+ 		mutex_unlock(&adc->lock);
+ 		iio_device_release_direct(indio_dev);
+ 		return ret ? ret : IIO_VAL_INT;
++	case IIO_CHAN_INFO_SAMP_FREQ:
++		*val = bflb_gpadc_freq(adc, adc->clk_div);
++		return IIO_VAL_INT;
+ 	case IIO_CHAN_INFO_SCALE:
+ 		/* mV per LSB: 3200 / 65536 / gain, the trim folded in */
+ 		*val = GPADC_REF_MV * GPADC_TRIM_ONE / 65536;
+@@ -268,6 +288,50 @@ static int bflb_gpadc_read_raw(struct iio_dev *indio_dev,
+ 	}
+ }
+ 
++static int bflb_gpadc_read_avail(struct iio_dev *indio_dev,
++				 struct iio_chan_spec const *chan,
++				 const int **vals, int *type, int *length,
++				 long mask)
++{
++	struct bflb_gpadc *adc = iio_priv(indio_dev);
++
++	if (mask != IIO_CHAN_INFO_SAMP_FREQ)
++		return -EINVAL;
++
++	*vals = adc->freq_avail;
++	*type = IIO_VAL_INT;
++	*length = ARRAY_SIZE(adc->freq_avail);
++	return IIO_AVAIL_LIST;
++}
++
++static int bflb_gpadc_write_raw(struct iio_dev *indio_dev,
++				struct iio_chan_spec const *chan,
++				int val, int val2, long mask)
++{
++	struct bflb_gpadc *adc = iio_priv(indio_dev);
++	unsigned int div, best = GPADC_CLK_DIV_32;
++
++	if (mask != IIO_CHAN_INFO_SAMP_FREQ)
++		return -EINVAL;
++
++	/* the closest rate the divider can make */
++	for (div = GPADC_CLK_DIV_8; div <= GPADC_CLK_DIV_32; div++)
++		if (abs(bflb_gpadc_freq(adc, div) - val) <
++		    abs(bflb_gpadc_freq(adc, best) - val))
++			best = div;
++
++	if (!iio_device_claim_direct(indio_dev))
++		return -EBUSY;
++	mutex_lock(&adc->lock);
++	adc->clk_div = best;
++	bflb_gpadc_update(adc->aon + GPADC_CONFIG1, GPADC_CLK_DIV,
++			  FIELD_PREP(GPADC_CLK_DIV, best));
++	mutex_unlock(&adc->lock);
++	iio_device_release_direct(indio_dev);
++
++	return 0;
++}
++
+ static int bflb_gpadc_read_label(struct iio_dev *indio_dev,
+ 				 struct iio_chan_spec const *chan, char *label)
+ {
+@@ -280,6 +344,8 @@ static int bflb_gpadc_read_label(struct iio_dev *indio_dev,
+ 
+ static const struct iio_info bflb_gpadc_info = {
+ 	.read_raw = bflb_gpadc_read_raw,
++	.read_avail = bflb_gpadc_read_avail,
++	.write_raw = bflb_gpadc_write_raw,
+ 	.read_label = bflb_gpadc_read_label,
+ };
+ 
+@@ -297,6 +363,9 @@ static const struct iio_info bflb_gpadc_info = {
+ 	.channel = (_ch),					\
+ 	.info_mask_separate = BIT(IIO_CHAN_INFO_RAW),		\
+ 	.info_mask_shared_by_type = BIT(IIO_CHAN_INFO_SCALE),	\
++	.info_mask_shared_by_all = BIT(IIO_CHAN_INFO_SAMP_FREQ), \
++	.info_mask_shared_by_all_available =			\
++		BIT(IIO_CHAN_INFO_SAMP_FREQ),			\
+ 	.scan_index = (_ch),					\
+ 	.scan_type = BFLB_GPADC_SCAN_TYPE,			\
+ }
+@@ -312,6 +381,9 @@ static const struct iio_chan_spec bflb_gpadc_channels[] = {
+ 		.channel = GPADC_CHAN_VBAT_HALF,
+ 		.info_mask_separate = BIT(IIO_CHAN_INFO_RAW) |
+ 				      BIT(IIO_CHAN_INFO_SCALE),
++		.info_mask_shared_by_all = BIT(IIO_CHAN_INFO_SAMP_FREQ),
++		.info_mask_shared_by_all_available =
++			BIT(IIO_CHAN_INFO_SAMP_FREQ),
+ 		.scan_index = 12,
+ 		.scan_type = BFLB_GPADC_SCAN_TYPE,
+ 	},
+@@ -319,6 +391,9 @@ static const struct iio_chan_spec bflb_gpadc_channels[] = {
+ 		.type = IIO_TEMP,
+ 		.channel = GPADC_CHAN_TSEN,
+ 		.info_mask_separate = BIT(IIO_CHAN_INFO_PROCESSED),
++		.info_mask_shared_by_all = BIT(IIO_CHAN_INFO_SAMP_FREQ),
++		.info_mask_shared_by_all_available =
++			BIT(IIO_CHAN_INFO_SAMP_FREQ),
+ 		.scan_index = -1,
+ 	},
+ };
+@@ -484,7 +559,7 @@ static void bflb_gpadc_init(struct bflb_gpadc *adc)
+ 
+ 	/* values from the vendor SDK: 1.82 V / 1.1 V internal rails */
+ 	writel(FIELD_PREP(GPADC_V18_SEL, 2) | FIELD_PREP(GPADC_V11_SEL, 1) |
+-	       FIELD_PREP(GPADC_CLK_DIV, GPADC_CLK_DIV_32) |
++	       FIELD_PREP(GPADC_CLK_DIV, adc->clk_div) |
+ 	       FIELD_PREP(GPADC_RES_SEL, GPADC_RES_16BIT),
+ 	       adc->aon + GPADC_CONFIG1);
+ 	udelay(1);
+@@ -509,7 +584,7 @@ static int bflb_gpadc_probe(struct platform_device *pdev)
+ 	struct bflb_gpadc *adc;
+ 	struct resource *res;
+ 	struct clk *clk;
+-	int ret;
++	int i, ret;
+ 
+ 	indio_dev = devm_iio_device_alloc(dev, sizeof(*adc));
+ 	if (!indio_dev)
+@@ -530,6 +605,15 @@ static int bflb_gpadc_probe(struct platform_device *pdev)
+ 	clk = devm_clk_get_optional_enabled(dev, "adc");
+ 	if (IS_ERR(clk))
+ 		return dev_err_probe(dev, PTR_ERR(clk), "failed to get ADC clock\n");
++	adc->clk_rate = clk_get_rate(clk) ?: GPADC_CLK_RATE_DEFAULT;
++
++	/*
++	 * Sample rates from the clock dividers, slowest first. Captures above
++	 * about 10 k words/s stall the DMA on the board, so /4 is left out.
++	 */
++	adc->clk_div = GPADC_CLK_DIV_32;
++	for (i = 0; i < ARRAY_SIZE(adc->freq_avail); i++)
++		adc->freq_avail[i] = bflb_gpadc_freq(adc, GPADC_CLK_DIV_32 - i);
+ 
+ 	ret = devm_mutex_init(dev, &adc->lock);
+ 	if (ret)
+-- 
+2.43.0
+
