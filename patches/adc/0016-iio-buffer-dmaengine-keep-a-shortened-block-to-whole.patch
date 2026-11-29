@@ -1,0 +1,49 @@
+From 3292ba68a7bb16e0ae4c09cd664ba15f2aaa9892 Mon Sep 17 00:00:00 2001
+From: ox64-dev <ox64-dev@example.invalid>
+Date: Sun, 29 Nov 2026 14:09:03 +0000
+Subject: [PATCH 16/19] iio: buffer-dmaengine: keep a shortened block to whole
+ scans
+
+A fileio block is half the buffer length in scans, which can be more
+than the DMA engine's maximum segment size. The transfer is then cut
+to that maximum, rounded only to the bus width, so the block can end in
+the middle of a scan: for three 32-bit channels and a 64 KiB limit,
+65536 bytes are 5461 scans and one word. The buffer code expects
+bytes_used to be a multiple of the bytes per datum.
+
+When the block is shortened, round it down to whole scans as well.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/iio/buffer/industrialio-buffer-dmaengine.c | 8 +++++++-
+ 1 file changed, 7 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/iio/buffer/industrialio-buffer-dmaengine.c b/drivers/iio/buffer/industrialio-buffer-dmaengine.c
+index b9f8b5b3aa6b..fceca75efb71 100644
+--- a/drivers/iio/buffer/industrialio-buffer-dmaengine.c
++++ b/drivers/iio/buffer/industrialio-buffer-dmaengine.c
+@@ -6,6 +6,7 @@
+ 
+ #include <linux/slab.h>
+ #include <linux/kernel.h>
++#include <linux/lcm.h>
+ #include <linux/cleanup.h>
+ #include <linux/dmaengine.h>
+ #include <linux/dma-mapping.h>
+@@ -142,7 +143,12 @@ static int iio_dmaengine_buffer_submit_block(struct iio_dma_buffer_queue *queue,
+ 		kfree(vecs);
+ 	} else {
+ 		max_size = min(block->size, dmaengine_buffer->max_size);
+-		max_size = round_down(max_size, dmaengine_buffer->align);
++		/* whole scans only, if the DMA limit cut the block short */
++		if (max_size < block->size)
++			max_size = rounddown(max_size, lcm(dmaengine_buffer->align,
++						queue->buffer.bytes_per_datum));
++		else
++			max_size = round_down(max_size, dmaengine_buffer->align);
+ 
+ 		if (queue->buffer.direction == IIO_BUFFER_DIRECTION_IN)
+ 			block->bytes_used = max_size;
+-- 
+2.43.0
+

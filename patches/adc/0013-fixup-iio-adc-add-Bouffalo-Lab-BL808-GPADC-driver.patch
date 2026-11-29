@@ -1,0 +1,291 @@
+From 1effe50b99df17e7651213ec3e05397364b725aa Mon Sep 17 00:00:00 2001
+From: ox64-dev <ox64-dev@example.invalid>
+Date: Sun, 29 Nov 2026 13:22:21 +0000
+Subject: [PATCH 13/19] fixup! iio: adc: add Bouffalo Lab BL808 GPADC driver
+
+Add buffered capture: continuous scan mode, with the DMA engine moving
+the result words into an IIO DMA buffer.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/iio/adc/Kconfig      |   5 +-
+ drivers/iio/adc/bflb-gpadc.c | 149 +++++++++++++++++++++++++++++++++--
+ 2 files changed, 147 insertions(+), 7 deletions(-)
+
+diff --git a/drivers/iio/adc/Kconfig b/drivers/iio/adc/Kconfig
+index b0b2ff28f992..90e171740f1d 100644
+--- a/drivers/iio/adc/Kconfig
++++ b/drivers/iio/adc/Kconfig
+@@ -706,9 +706,12 @@ config BFLB_GPADC
+ 	tristate "Bouffalo Lab BL808 GPADC driver"
+ 	depends on ARCH_BOUFFALOLAB || COMPILE_TEST
+ 	depends on HAS_IOMEM
++	select IIO_BUFFER
++	select IIO_BUFFER_DMAENGINE
+ 	help
+ 	  Say yes here to build support for the general purpose ADC of the
+-	  Bouffalo Lab BL808: 12 external channels and the battery voltage.
++	  Bouffalo Lab BL808: 12 external channels, the battery voltage and
++	  the chip temperature, with buffered capture through DMA.
+ 
+ 	  To compile this driver as a module, choose M here: the module will be
+ 	  called bflb-gpadc.
+diff --git a/drivers/iio/adc/bflb-gpadc.c b/drivers/iio/adc/bflb-gpadc.c
+index 47f8f2918008..ace04fa2bbeb 100644
+--- a/drivers/iio/adc/bflb-gpadc.c
++++ b/drivers/iio/adc/bflb-gpadc.c
+@@ -12,6 +12,11 @@
+  * reference, temp = (|v0 - v1| - offset) / 7.753 degC, with the offset
+  * from the same efuse word.
+  *
++ * With a DMA channel, the voltage channels can also be captured into an
++ * IIO buffer: the ADC then runs in continuous scan mode and the DMA
++ * controller moves each 32-bit result word (value in [15:0], channel
++ * number in [25:21]) from the FIFO to memory.
++ *
+  * The ADC and bus clocks are optional: without them the driver relies on
+  * the boot code having enabled them.
+  */
+@@ -20,8 +25,11 @@
+ #include <linux/bitops.h>
+ #include <linux/clk.h>
+ #include <linux/delay.h>
++#include <linux/dmaengine.h>
+ #include <linux/io.h>
+ #include <linux/iopoll.h>
++#include <linux/iio/buffer.h>
++#include <linux/iio/buffer-dmaengine.h>
+ #include <linux/iio/iio.h>
+ #include <linux/math.h>
+ #include <linux/math64.h>
+@@ -44,9 +52,13 @@
+ #define  GPADC_SEN_SEL		GENMASK(30, 28)
+ #define  GPADC_SEN_TEST_EN	BIT(31)
+ #define GPADC_CONFIG1		0x04
++#define  GPADC_CONT_CONV_EN	BIT(1)
+ #define  GPADC_RES_SEL		GENMASK(4, 2)
+ #define  GPADC_RES_16BIT	4
++#define  GPADC_CLK_ANA_INV	BIT(17)
+ #define  GPADC_CLK_DIV		GENMASK(20, 18)
++#define  GPADC_SCAN_LENGTH	GENMASK(24, 21)
++#define  GPADC_SCAN_EN		BIT(25)
+ #define  GPADC_CLK_DIV_32	7
+ #define  GPADC_DITHER_EN	BIT(26)
+ #define  GPADC_V11_SEL		GENMASK(28, 27)
+@@ -67,6 +79,11 @@
+ #define  GPADC_TEST_SEL		GENMASK(21, 19)
+ #define  GPADC_DLY_SEL		GENMASK(30, 28)
+ #define  GPADC_TSVBE_LOW	BIT(31)
++#define GPADC_SCN_POS1		0x0c	/* scan slots 0-5, 5 bits each */
++#define GPADC_SCN_POS2		0x10	/* scan slots 6-11 */
++#define GPADC_SCN_NEG1		0x14
++#define GPADC_SCN_NEG2		0x18
++#define GPADC_SCAN_SLOTS	12
+ #define GPADC_ISR		0x20
+ #define  GPADC_NEG_SATUR_MASK	BIT(8)
+ #define  GPADC_POS_SATUR_MASK	BIT(9)
+@@ -115,6 +132,7 @@ struct bflb_gpadc {
+ 	struct mutex lock;	/* one conversion at a time */
+ 	int gain;		/* gain in 1/2048 units, from the trim */
+ 	int tsen_offset;	/* sensor offset in LSBs, from the efuse */
++	u32 saved_cfg1;		/* single-conversion setup while scanning */
+ };
+ 
+ static void bflb_gpadc_update(void __iomem *reg, u32 mask, u32 val)
+@@ -227,14 +245,16 @@ static int bflb_gpadc_read_raw(struct iio_dev *indio_dev,
+ 
+ 	switch (mask) {
+ 	case IIO_CHAN_INFO_RAW:
+-		mutex_lock(&adc->lock);
+-		ret = bflb_gpadc_convert(adc, chan->channel, val);
+-		mutex_unlock(&adc->lock);
+-		return ret ? ret : IIO_VAL_INT;
+ 	case IIO_CHAN_INFO_PROCESSED:
++		if (!iio_device_claim_direct(indio_dev))
++			return -EBUSY;
+ 		mutex_lock(&adc->lock);
+-		ret = bflb_gpadc_read_temp(adc, val);
++		if (mask == IIO_CHAN_INFO_RAW)
++			ret = bflb_gpadc_convert(adc, chan->channel, val);
++		else
++			ret = bflb_gpadc_read_temp(adc, val);
+ 		mutex_unlock(&adc->lock);
++		iio_device_release_direct(indio_dev);
+ 		return ret ? ret : IIO_VAL_INT;
+ 	case IIO_CHAN_INFO_SCALE:
+ 		/* mV per LSB: 3200 / 65536 / gain, the trim folded in */
+@@ -263,12 +283,22 @@ static const struct iio_info bflb_gpadc_info = {
+ 	.read_label = bflb_gpadc_read_label,
+ };
+ 
++/* the raw FIFO word: value in the low 16 bits, channel number above */
++#define BFLB_GPADC_SCAN_TYPE {					\
++	.sign = 'u',						\
++	.realbits = 16,						\
++	.storagebits = 32,					\
++	.endianness = IIO_LE,					\
++}
++
+ #define BFLB_GPADC_CHAN(_ch) {					\
+ 	.type = IIO_VOLTAGE,					\
+ 	.indexed = 1,						\
+ 	.channel = (_ch),					\
+ 	.info_mask_separate = BIT(IIO_CHAN_INFO_RAW),		\
+ 	.info_mask_shared_by_type = BIT(IIO_CHAN_INFO_SCALE),	\
++	.scan_index = (_ch),					\
++	.scan_type = BFLB_GPADC_SCAN_TYPE,			\
+ }
+ 
+ static const struct iio_chan_spec bflb_gpadc_channels[] = {
+@@ -282,14 +312,114 @@ static const struct iio_chan_spec bflb_gpadc_channels[] = {
+ 		.channel = GPADC_CHAN_VBAT_HALF,
+ 		.info_mask_separate = BIT(IIO_CHAN_INFO_RAW) |
+ 				      BIT(IIO_CHAN_INFO_SCALE),
++		.scan_index = 12,
++		.scan_type = BFLB_GPADC_SCAN_TYPE,
+ 	},
+ 	{
+ 		.type = IIO_TEMP,
+ 		.channel = GPADC_CHAN_TSEN,
+ 		.info_mask_separate = BIT(IIO_CHAN_INFO_PROCESSED),
++		.scan_index = -1,
+ 	},
+ };
+ 
++static int bflb_gpadc_buffer_postenable(struct iio_dev *indio_dev)
++{
++	struct bflb_gpadc *adc = iio_priv(indio_dev);
++	const unsigned long *mask = indio_dev->active_scan_mask;
++	u32 pos[2] = { }, neg[2] = { };
++	unsigned int bit, n = 0;
++	bool vbat = false;
++
++	/* program the enabled channels into the scan slots, in scan order */
++	for_each_set_bit(bit, mask, iio_get_masklength(indio_dev)) {
++		const struct iio_chan_spec *chan = &indio_dev->channels[bit];
++
++		if (n == GPADC_SCAN_SLOTS)
++			return -EINVAL;
++		vbat |= chan->channel == GPADC_CHAN_VBAT_HALF;
++		pos[n / 6] |= chan->channel << (n % 6 * 5);
++		neg[n / 6] |= GPADC_CHAN_GND << (n % 6 * 5);
++		n++;
++	}
++	if (!n)
++		return -EINVAL;
++
++	mutex_lock(&adc->lock);
++	writel(pos[0], adc->aon + GPADC_SCN_POS1);
++	writel(pos[1], adc->aon + GPADC_SCN_POS2);
++	writel(neg[0], adc->aon + GPADC_SCN_NEG1);
++	writel(neg[1], adc->aon + GPADC_SCN_NEG2);
++	if (vbat)
++		bflb_gpadc_update(adc->aon + GPADC_CONFIG2, 0, GPADC_VBAT_EN);
++
++	adc->saved_cfg1 = readl(adc->aon + GPADC_CONFIG1);
++	bflb_gpadc_update(adc->aon + GPADC_CONFIG1, GPADC_SCAN_LENGTH,
++			  GPADC_SCAN_EN | GPADC_CLK_ANA_INV |
++			  GPADC_CONT_CONV_EN |
++			  FIELD_PREP(GPADC_SCAN_LENGTH, n - 1));
++
++	/* a DMA request for every result word */
++	bflb_gpadc_update(adc->gpip + GPIP_CONFIG, GPIP_FIFO_THL, GPIP_FIFO_CLR);
++	bflb_gpadc_update(adc->gpip + GPIP_CONFIG, GPIP_FIFO_CLR, GPIP_DMA_EN);
++
++	bflb_gpadc_update(adc->aon + GPADC_CMD, GPADC_CONV_START, 0);
++	fsleep(100);
++	bflb_gpadc_update(adc->aon + GPADC_CMD, 0, GPADC_CONV_START);
++	mutex_unlock(&adc->lock);
++
++	return 0;
++}
++
++static int bflb_gpadc_buffer_predisable(struct iio_dev *indio_dev)
++{
++	struct bflb_gpadc *adc = iio_priv(indio_dev);
++
++	mutex_lock(&adc->lock);
++	bflb_gpadc_update(adc->aon + GPADC_CMD, GPADC_CONV_START, 0);
++	writel(adc->saved_cfg1, adc->aon + GPADC_CONFIG1);
++	bflb_gpadc_update(adc->aon + GPADC_CONFIG2, GPADC_VBAT_EN, 0);
++	bflb_gpadc_update(adc->gpip + GPIP_CONFIG, GPIP_DMA_EN, GPIP_FIFO_CLR);
++	bflb_gpadc_update(adc->gpip + GPIP_CONFIG, GPIP_FIFO_CLR, 0);
++	mutex_unlock(&adc->lock);
++
++	return 0;
++}
++
++static const struct iio_buffer_setup_ops bflb_gpadc_buffer_ops = {
++	.postenable = bflb_gpadc_buffer_postenable,
++	.predisable = bflb_gpadc_buffer_predisable,
++};
++
++static int bflb_gpadc_setup_dma(struct device *dev, struct iio_dev *indio_dev,
++				phys_addr_t gpip)
++{
++	struct dma_slave_config cfg = {
++		.direction = DMA_DEV_TO_MEM,
++		.src_addr = gpip + GPIP_DATA,
++		.src_addr_width = DMA_SLAVE_BUSWIDTH_4_BYTES,
++		.src_maxburst = 1,
++	};
++	struct dma_chan *chan;
++	int ret;
++
++	chan = devm_dma_request_chan(dev, "rx");
++	if (IS_ERR(chan)) {
++		ret = PTR_ERR(chan);
++		if (ret == -ENODEV)
++			return 0;	/* no DMA: direct reads only */
++		return dev_err_probe(dev, ret, "failed to get DMA channel\n");
++	}
++
++	ret = dmaengine_slave_config(chan, &cfg);
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to configure DMA\n");
++
++	indio_dev->setup_ops = &bflb_gpadc_buffer_ops;
++	return devm_iio_dmaengine_buffer_setup_with_handle(dev, indio_dev, chan,
++						IIO_BUFFER_DIRECTION_IN);
++}
++
+ static bool bflb_gpadc_trim_ok(u32 word, u32 en, u32 parity, u32 value)
+ {
+ 	return (word & en) && !!(word & parity) == (hweight32(value) & 1);
+@@ -377,6 +507,7 @@ static int bflb_gpadc_probe(struct platform_device *pdev)
+ 	struct device *dev = &pdev->dev;
+ 	struct iio_dev *indio_dev;
+ 	struct bflb_gpadc *adc;
++	struct resource *res;
+ 	struct clk *clk;
+ 	int ret;
+ 
+@@ -388,7 +519,8 @@ static int bflb_gpadc_probe(struct platform_device *pdev)
+ 	adc->aon = devm_platform_ioremap_resource_byname(pdev, "aon");
+ 	if (IS_ERR(adc->aon))
+ 		return PTR_ERR(adc->aon);
+-	adc->gpip = devm_platform_ioremap_resource_byname(pdev, "gpip");
++	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "gpip");
++	adc->gpip = devm_ioremap_resource(dev, res);
+ 	if (IS_ERR(adc->gpip))
+ 		return PTR_ERR(adc->gpip);
+ 
+@@ -415,6 +547,10 @@ static int bflb_gpadc_probe(struct platform_device *pdev)
+ 	indio_dev->channels = bflb_gpadc_channels;
+ 	indio_dev->num_channels = ARRAY_SIZE(bflb_gpadc_channels);
+ 
++	ret = bflb_gpadc_setup_dma(dev, indio_dev, res->start);
++	if (ret)
++		return ret;
++
+ 	return devm_iio_device_register(dev, indio_dev);
+ }
+ 
+@@ -435,3 +571,4 @@ module_platform_driver(bflb_gpadc_driver);
+ 
+ MODULE_DESCRIPTION("Bouffalo Lab BL808 GPADC driver");
+ MODULE_LICENSE("GPL");
++MODULE_IMPORT_NS("IIO_DMAENGINE_BUFFER");
+-- 
+2.43.0
+

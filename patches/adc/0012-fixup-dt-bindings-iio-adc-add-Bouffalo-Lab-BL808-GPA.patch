@@ -1,0 +1,42 @@
+From e72d6dfa9e6c59838ba289d990f13bb630f81e78 Mon Sep 17 00:00:00 2001
+From: ox64-dev <ox64-dev@example.invalid>
+Date: Sun, 29 Nov 2026 13:22:21 +0000
+Subject: [PATCH 12/19] fixup! dt-bindings: iio: adc: add Bouffalo Lab BL808
+ GPADC
+
+Describe the optional DMA request for buffered capture.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../devicetree/bindings/iio/adc/bflb,bl808-gpadc.yaml    | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+diff --git a/Documentation/devicetree/bindings/iio/adc/bflb,bl808-gpadc.yaml b/Documentation/devicetree/bindings/iio/adc/bflb,bl808-gpadc.yaml
+index 5afc1ab633a7..2ec7ae7857a5 100644
+--- a/Documentation/devicetree/bindings/iio/adc/bflb,bl808-gpadc.yaml
++++ b/Documentation/devicetree/bindings/iio/adc/bflb,bl808-gpadc.yaml
+@@ -45,6 +45,13 @@ properties:
+       - const: adc
+       - const: bus
+ 
++  dmas:
++    maxItems: 1
++    description: DMA request for the result FIFO, for buffered capture
++
++  dma-names:
++    const: rx
++
+   "#io-channel-cells":
+     const: 1
+ 
+@@ -65,5 +72,7 @@ examples:
+         reg-names = "aon", "gpip", "trim";
+         clocks = <&glb_clk BL808_GLB_GPADC>, <&glb_clk BL808_GLB_GATE_GPIP>;
+         clock-names = "adc", "bus";
++        dmas = <&dma0 22>;
++        dma-names = "rx";
+         #io-channel-cells = <1>;
+     };
+-- 
+2.43.0
+

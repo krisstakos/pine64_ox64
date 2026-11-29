@@ -1,0 +1,42 @@
+From 03d129b673219cd8ff464df722d580d283d44886 Mon Sep 17 00:00:00 2001
+From: ox64-dev <ox64-dev@example.invalid>
+Date: Sun, 29 Nov 2026 14:10:42 +0000
+Subject: [PATCH 18/19] fixup! iio: buffer-dmaengine: keep a shortened block to
+ whole scans
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/iio/buffer/industrialio-buffer-dmaengine.c | 9 ++++-----
+ 1 file changed, 4 insertions(+), 5 deletions(-)
+
+diff --git a/drivers/iio/buffer/industrialio-buffer-dmaengine.c b/drivers/iio/buffer/industrialio-buffer-dmaengine.c
+index fceca75efb71..03e650269653 100644
+--- a/drivers/iio/buffer/industrialio-buffer-dmaengine.c
++++ b/drivers/iio/buffer/industrialio-buffer-dmaengine.c
+@@ -83,7 +83,7 @@ static int iio_dmaengine_buffer_submit_block(struct iio_dma_buffer_queue *queue,
+ 	enum dma_transfer_direction dma_dir;
+ 	struct scatterlist *sgl;
+ 	struct dma_vec *vecs;
+-	size_t max_size;
++	size_t max_size, unit;
+ 	dma_cookie_t cookie;
+ 	size_t len_total;
+ 	unsigned int i;
+@@ -144,11 +144,10 @@ static int iio_dmaengine_buffer_submit_block(struct iio_dma_buffer_queue *queue,
+ 	} else {
+ 		max_size = min(block->size, dmaengine_buffer->max_size);
+ 		/* whole scans only, if the DMA limit cut the block short */
++		unit = dmaengine_buffer->align;
+ 		if (max_size < block->size)
+-			max_size = rounddown(max_size, lcm(dmaengine_buffer->align,
+-						queue->buffer.bytes_per_datum));
+-		else
+-			max_size = round_down(max_size, dmaengine_buffer->align);
++			unit = lcm(unit, queue->buffer.bytes_per_datum);
++		max_size = rounddown(max_size, unit);
+ 
+ 		if (queue->buffer.direction == IIO_BUFFER_DIRECTION_IN)
+ 			block->bytes_used = max_size;
+-- 
+2.43.0
+

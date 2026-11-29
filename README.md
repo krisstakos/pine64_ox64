@@ -76,7 +76,7 @@ messages. The topics own disjoint files, so they merge without conflicts.
 | `ox64/reboot-bflb` | **new:** `syscon-reboot` node (GLB_SWRST_CFG2 power-on reset), on top of dma-bflb for the GLB syscon node. Needs the firmware-m0-loader fix. See [Reboot](#reboot) | written here; board-tested 2026-11-28 (`reboot` comes back, 4/4) |
 | `ox64/clk-consumers` | **new:** clk-bflb + spi/i2c/pwm/usb merged, then one DT commit: D0 UART/I2C/SPI take MM_GLB clocks (placeholders dropped), uart1 takes the new GLB MCU UART clock, PWM gets its bus gate, GLB clocks get `bflb,pds`. Driver side on clk-bflb (MCU system clock tree, MCU UART clock, as `fixup!` commits) and pwm-bflb (optional `bus` clock). See [Clock consumers](#clock-consumers) | **board-tested 2026-11-28** on integration 9ce62728dded: all tests pass |
 | `ox64/wdt-bflb` | **new:** watchdog driver for the MCU timer block (`bflb_wdt`, 1..511 s, reports a watchdog reset as `WDIOF_CARDRESET`) + binding + DTS (f32k fixed clock, timer gate as bus clock), on top of clk-bflb. Needs the firmware-m0-loader fix below. See [Watchdog](#watchdog) | **board-tested 2026-11-28**: feeds, stops on magic close, resets the chip and comes back |
-| `ox64/adc-bflb` | **new:** IIO driver for the GPADC (12 external channels + battery, polled, 16-bit, efuse gain trim) + binding + DTS (enabled on Ox64 pins 29/34), on top of clk-bflb. See [ADC](#adc) | **board-tested 2026-11-29**: both header channels read 0 V / 3.3 V correctly, vbat 3.175 V |
+| `ox64/adc-bflb` | **new:** IIO driver for the GPADC (12 external channels + battery, 16-bit, efuse gain trim, chip temperature, DMA buffered capture at 2.4-9.8 k words/s) + binding + DTS (enabled on Ox64 pins 29/34), on top of clk-bflb. See [ADC](#adc) | **board-tested 2026-11-29**: both header channels read 0 V / 3.3 V correctly, vbat 3.175 V |
 | `ox64/integration` | `origin/master` + merge of all `ox64/*` | builds clean, 0 warnings; **boot-tested 2026-11-28** (d8913c37a9a4): same drivers bind as on the test kernel plus the clock controllers; SD, Wi-Fi (STA), hwrng, I2C bus scan, PWM sysfs and `reboot` work. Only SDH and DMA0 take clocks from the clock driver so far; the other drivers still use fixed DT clocks, and the MCU bus gates report rate 0 (bus clock not modelled) |
 | `ox64-ref/openbouffalo-v6.5` | the untouched stack on v6.5 | known-good reference |
 
@@ -339,7 +339,7 @@ firmware-m0-loader fix as `0009`). Facts checked on the board:
 ## ADC
 
 `ox64/adc-bflb` (patches in [patches/adc/](patches/adc/); 0005-0006 are the
-clock fixups for `ox64/clk-bflb`) adds an IIO driver
+clock fixups for `ox64/clk-bflb`, 0015/0016/0018 are IIO core fixes) adds an IIO driver
 for the BL808 GPADC, based on the bl_mcu_sdk `bflb_adc.c` sequence.
 
 - Ox64 inputs (from the Pine64 pinout): header pin 29 = GPIO11 = ADC3 and
@@ -374,8 +374,39 @@ for the BL808 GPADC, based on the bl_mcu_sdk `bflb_adc.c` sequence.
 - Pitfall: Python mmap of /dev/mem does byte accesses, which these
   registers don't support (reads return the low byte, writes corrupt).
   Use devmem.
-- Not done: scan mode, DMA, interrupts (GPADC IRQ is M0 IRQ 25), buffered
-  IIO, differential mode, a thermal zone for the temperature.
+- Buffered capture (DMA): `dmas = <&dma0 22>` (DMA0 request 22, source
+  GPIP + 4). Enable channels in `buffer0/in_voltageN_en`, set
+  `buffer0/length` (scans) and `sampling_frequency`, set `buffer0/enable`,
+  then read `/dev/iio:device0`. Each sample is a 32-bit LE word: value
+  [15:0], negative channel [20:16] (23 = ground), positive channel [25:21].
+  `scripts/board/adc-capture.py [s] [ch...] [-o csv]` does it all.
+  - The ADC runs in continuous scan mode (CONFIG1 SCAN_EN, CONT_CONV_EN,
+    CLK_ANA_INV, SCAN_LENGTH; slots in SCN_POS1/2, NEG1/2) and the GPIP
+    block raises a DMA request per FIFO word.
+  - `sampling_frequency` is in words/s, shared by the scanned channels:
+    20 MHz / (div x 256 clocks a 16-bit word), div 32..8 = 2441, 3255, 3906,
+    4882, 6510, 9765. Measured rates are within 0.1 %. 19.5 k words/s and
+    up (div 4, or 12/14-bit modes) stall the capture, so they are not offered.
+  - Direct reads and frequency changes return EBUSY while buffering.
+  - Two IIO core bugs showed up as a misaligned scan order on every second
+    run and a doubled first-block latency: buffer-dma did not reset
+    `fileio.next_dequeue` on update (0015), and buffer-dmaengine cut blocks
+    above the 64 KiB DMA segment limit to a size that is not whole scans
+    (0016, 0018). Both are standalone commits on the topic.
+  - Overrun: if the reader falls more than one buffer behind (no free DMA
+    block), the 32-word FIFO fills (GPIP_CONFIG count 32, FIFO_FULL) and the
+    scan keeps running, so words are dropped and the scan order slips, in 2
+    of 3 cases. The driver cannot see this (the IIO DMA buffer owns the
+    callbacks); adc-capture.py resyncs on the channel number and counts
+    slips. Seen with a memory-hungry reader on the 46 MB board (swap) and
+    reproduced by stopping the reader for 7-16 s with the default 5 s buffer.
+  - Soak: 90 s and 2 x 120 s at 9765 words/s, 3 channels, with 1000-byte
+    pings at 5/s: no slips while the reader keeps up. A silent board reset
+    was seen once at the end of a 30 s capture early on; it did not come
+    back in five later long runs, 150 enable/disable cycles or the overrun
+    tests, and the cause is unknown (no oops, watchdog inactive).
+- Not done: interrupts (GPADC IRQ is M0 IRQ 25), an overrun counter,
+  differential mode, a thermal zone for the temperature.
 
 ## Clock consumers
 

@@ -1,0 +1,34 @@
+From b584782e39295a0ccc30ba0d7235b43a9cdd1ffc Mon Sep 17 00:00:00 2001
+From: ox64-dev <ox64-dev@example.invalid>
+Date: Sun, 29 Nov 2026 14:08:50 +0000
+Subject: [PATCH 15/19] iio: buffer-dma: restart dequeuing at the first block
+ on update
+
+iio_dma_buffer_request_update() puts the fileio blocks back on the
+incoming list in index order, so the DMA fills block 0 first after the
+buffer is enabled again. fileio.next_dequeue keeps its old value though:
+after a capture that consumed an odd number of blocks, read() waits for
+block 1 and returns block 0's older data after it, out of order.
+
+Reset next_dequeue together with active_block.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/iio/buffer/industrialio-buffer-dma.c | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/drivers/iio/buffer/industrialio-buffer-dma.c b/drivers/iio/buffer/industrialio-buffer-dma.c
+index 1daac23087a7..a5784bf63b9d 100644
+--- a/drivers/iio/buffer/industrialio-buffer-dma.c
++++ b/drivers/iio/buffer/industrialio-buffer-dma.c
+@@ -346,6 +346,7 @@ int iio_dma_buffer_request_update(struct iio_buffer *buffer)
+ 
+ 	queue->fileio.block_size = size;
+ 	queue->fileio.active_block = NULL;
++	queue->fileio.next_dequeue = 0;
+ 
+ 	scoped_guard(spinlock_irq, &queue->list_lock) {
+ 		for (i = 0; i < ARRAY_SIZE(queue->fileio.blocks); i++) {
+-- 
+2.43.0
+
