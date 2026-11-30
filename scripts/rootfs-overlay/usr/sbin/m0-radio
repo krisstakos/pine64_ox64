@@ -1,0 +1,120 @@
+#!/bin/sh
+# Switch the BL808 M0 core between the Wi-Fi and the Bluetooth firmware.
+#
+#   m0-radio wifi | bt | off     switch now
+#   m0-radio status              which one runs
+#   m0-radio default wifi|bt|off what S45m0radio starts at boot
+#
+# Wi-Fi (bflb_wifi, bl808-m0-fh.bin) and Bluetooth (btbflb, bl808-m0-bt.bin)
+# are separate M0 images, so only one runs at a time; loading a driver
+# loads its firmware and restarts M0. Both modules are blacklisted
+# (/etc/modprobe.d/m0-radio.conf) so the boot-time coldplug does not load
+# both: this script is the only thing that picks one.
+#
+# Switching away from Wi-Fi drops a session that runs over it; the switch
+# still completes (SIGHUP is ignored, output goes to /var/log/m0-radio.log).
+
+DEFAULTS=/etc/default/m0-radio
+LOG=/var/log/m0-radio.log
+WPA_CONF=/etc/wpa-sae.conf
+GLB_SWRST_CFG2=0x20000548	# bit 1: M0 CPU reset
+
+log() { echo "m0-radio: $*"; echo "$(date '+%F %T') $*" >> "$LOG" 2>/dev/null; }
+
+loaded() { [ -d "/sys/module/$1" ]; }
+
+current() {
+	if loaded bflb_wifi; then echo wifi
+	elif loaded btbflb; then echo bt
+	else echo off
+	fi
+}
+
+# The M0 restarts on a 0 -> 1 edge of its reset bit; kernels without
+# "firmware: bflb-m0-fw: pulse the M0 reset bit" only set it, so drop it
+# first. Harmless with the fix (M0 is halted at this point anyway).
+m0_reset_low() {
+	command -v devmem >/dev/null || return 0
+	v=$(devmem $GLB_SWRST_CFG2 32) || return 0
+	devmem $GLB_SWRST_CFG2 32 "$(printf 0x%x $((v & ~2)))"
+}
+
+stop_wifi() {
+	loaded bflb_wifi || return 0
+	killall wpa_supplicant hostapd 2>/dev/null
+	ip link set wlan0 down 2>/dev/null
+	rmmod bflb_wifi && log "Wi-Fi stopped"
+}
+
+stop_bt() {
+	loaded btbflb || return 0
+	killall bluetoothd 2>/dev/null
+	rmmod btbflb && log "Bluetooth stopped"
+}
+
+start_wifi() {
+	m0_reset_low
+	modprobe bflb_wifi || { log "bflb_wifi failed to load"; return 1; }
+	i=0
+	while [ ! -e /sys/class/net/wlan0 ] && [ $i -lt 10 ]; do sleep 1; i=$((i + 1)); done
+	[ -e /sys/class/net/wlan0 ] || { log "no wlan0"; return 1; }
+	if [ -r "$WPA_CONF" ]; then
+		wpa_supplicant -B -i wlan0 -c "$WPA_CONF" -f /tmp/wpa3.log
+	fi
+	log "Wi-Fi started"
+}
+
+start_bt() {
+	m0_reset_low
+	modprobe btbflb || { log "btbflb failed to load"; return 1; }
+	i=0
+	while [ ! -e /sys/class/bluetooth/hci0 ] && [ $i -lt 5 ]; do sleep 1; i=$((i + 1)); done
+	[ -e /sys/class/bluetooth/hci0 ] || { log "no hci0"; return 1; }
+	# bluetoothd (BlueZ) powers hci0 up and owns it from there
+	if command -v bluetoothd >/dev/null && ! pidof bluetoothd >/dev/null; then
+		for d in /usr/libexec/bluetooth /usr/lib/bluetooth /usr/sbin; do
+			[ -x $d/bluetoothd ] && { $d/bluetoothd; break; }
+		done
+	fi
+	log "Bluetooth started"
+}
+
+switch() {
+	want=$1
+	have=$(current)
+	[ "$want" = "$have" ] && { echo "m0-radio: $want already running"; return 0; }
+	# keep going if the session we run in goes away with Wi-Fi
+	trap '' HUP
+	if [ "$have" = wifi ] && [ -t 1 ]; then
+		echo "m0-radio: switching Wi-Fi -> $want, log in $LOG"
+		exec >> "$LOG" 2>&1 < /dev/null
+	fi
+	stop_wifi
+	stop_bt
+	case $want in
+	wifi) start_wifi ;;
+	bt) start_bt ;;
+	off) log "M0 radio off" ;;
+	esac
+}
+
+case "$1" in
+wifi|bt|off)
+	switch "$1"
+	;;
+status)
+	echo "$(current)"
+	;;
+default)
+	case "$2" in
+	wifi|bt|off) mkdir -p "$(dirname $DEFAULTS)"; echo "M0_RADIO=$2" > $DEFAULTS
+		echo "m0-radio: boot default is $2" ;;
+	"") . $DEFAULTS 2>/dev/null; echo "${M0_RADIO:-wifi}" ;;
+	*) echo "usage: $0 default [wifi|bt|off]" >&2; exit 2 ;;
+	esac
+	;;
+*)
+	echo "usage: $0 wifi|bt|off|status|default [wifi|bt|off]" >&2
+	exit 2
+	;;
+esac

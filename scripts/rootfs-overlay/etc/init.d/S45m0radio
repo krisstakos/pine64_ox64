@@ -1,0 +1,22 @@
+#!/bin/sh
+# Start the M0 radio firmware chosen in /etc/default/m0-radio
+# (M0_RADIO=wifi|bt|off, default wifi). Switch at runtime with m0-radio.
+
+M0_RADIO=wifi
+[ -r /etc/default/m0-radio ] && . /etc/default/m0-radio
+
+case "$1" in
+start)
+	/usr/sbin/m0-radio "$M0_RADIO"
+	;;
+stop)
+	/usr/sbin/m0-radio off
+	;;
+restart|reload)
+	"$0" stop
+	"$0" start
+	;;
+*)
+	echo "Usage: $0 {start|stop|restart}"
+	exit 1
+esac
