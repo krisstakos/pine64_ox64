@@ -36,6 +36,11 @@ else
 fi
 
 if [ -d /work/local/rootfs-overlay ]; then
+	# a directory there replaces a symlink in the target (/etc/dropbear
+	# links to /var/run/dropbear: keeping the host key makes it a directory)
+	(cd /work/local/rootfs-overlay && find . -mindepth 1 -type d) | while read -r d; do
+		[ -L "$TARGET/$d" ] && rm "$TARGET/$d"
+	done
 	cp -a /work/local/rootfs-overlay/. "$TARGET/"
 	echo ">> local/rootfs-overlay: $(cd /work/local/rootfs-overlay && find . -type f | tr '\n' ' ')"
 fi
