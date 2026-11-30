@@ -1,0 +1,78 @@
+/*
+ * Pine64 Ox64: M0 image loaded by Linux (running on D0) into the reserved
+ * PSRAM window 0x53F00000 (1 MiB, the same one the Wi-Fi firmware uses) and
+ * entered at its first byte. Built on top of the m1s_dock board (same
+ * BL808, UART0 on GPIO14/15 = Ox64 header pins 1/2).
+ *
+ * Every peripheral Linux drives is disabled here: this image must touch
+ * only UART0, the radio and M0-local state.
+ */
+
+/ {
+	chosen {
+		zephyr,flash = &m0_image;
+		zephyr,code-partition = &m0_image_partition;
+		zephyr,bt-c2h-uart = &uart0;
+		/delete-property/ zephyr,flash-controller;
+		/delete-property/ zephyr,console;
+		/delete-property/ zephyr,shell-uart;
+		/delete-property/ zephyr,entropy;
+		/* MM DRAM and PSRAM belong to D0 */
+		/delete-property/ bflb,heap-ram-early;
+		/delete-property/ bflb,heap-ram-late;
+	};
+
+	aliases {
+		/delete-property/ watchdog0;
+		/delete-property/ led0;
+		/delete-property/ pwm-led0;
+		/delete-property/ sw0;
+		/delete-property/ sdhc0;
+	};
+
+	/* Not flash: the PSRAM window Linux copies this image into */
+	m0_image: memory@53f00000 {
+		compatible = "soc-nv-flash";
+		reg = <0x53f00000 DT_SIZE_M(1)>;
+		ranges = <0x0 0x53f00000 DT_SIZE_M(1)>;
+		#address-cells = <1>;
+		#size-cells = <1>;
+
+		partitions {
+			ranges;
+			#address-cells = <1>;
+			#size-cells = <1>;
+
+			m0_image_partition: partition@0 {
+				compatible = "zephyr,mapped-partition";
+				reg = <0x0 DT_SIZE_M(1)>;
+				label = "m0-image";
+			};
+		};
+	};
+};
+
+&uart0 {
+	current-speed = <115200>;
+};
+
+&psram_uhs_ctrl { status = "disabled"; };
+&uart1 { status = "disabled"; };
+&gpio0 { status = "disabled"; };
+&gpio1 { status = "disabled"; };
+&wdt0 { status = "disabled"; };
+&sec_eng_trng { status = "disabled"; };
+&sec_eng_aes { status = "disabled"; };
+&sec_eng_sha { status = "disabled"; };
+&wifi0 { status = "disabled"; };
+&sdhc0 { status = "disabled"; };
+&i2c0 { status = "disabled"; };
+
+/*
+ * HBN/AON: Linux's RTC and low-power drivers own the HBN IRQ sources and
+ * the brown-out setup, and the regulators would rewrite HBN_CTL.
+ */
+&powerctrl { status = "disabled"; };
+&reg_soc { status = "disabled"; };
+&reg_rt { status = "disabled"; };
+&reg_aon { status = "disabled"; };
