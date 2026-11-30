@@ -1,0 +1,12 @@
+#!/bin/sh
+# zswap picks its compressor before the BL808 LZ4 engine driver binds,
+# so switch the zswap pool to the engine once userspace runs.
+P=/sys/module/zswap/parameters/compressor
+case "$1" in
+start)
+	if [ -d /sys/bus/platform/drivers/bflb-lz4d ] && [ -w "$P" ]; then
+		echo lz4-bflb > "$P" && echo "zswap: compressor $(cat $P)"
+	fi
+	;;
+esac
+exit 0
