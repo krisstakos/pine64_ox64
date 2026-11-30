@@ -1,0 +1,13 @@
+/*
+ * Leave the top 8 KiB of the M0 RAM (0x22039000..0x2203b000) to the
+ * D0 <-> M0 HCI rings: Zephyr gets OCRAM + 36 KiB of WRAM.
+ */
+&wram {
+	reg = <0x10000 DT_SIZE_K(36)>;
+	ranges = <0x0 0x10000 DT_SIZE_K(36)>;
+};
+
+&all_ram {
+	reg = <0x62020000 DT_SIZE_K(100)>;
+	ranges = <0x0 0x62020000 DT_SIZE_K(100)>;
+};

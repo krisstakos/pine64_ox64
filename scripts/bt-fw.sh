@@ -64,6 +64,13 @@ build() {
 	cp build/bt-hci/zephyr/zephyr.bin "$OUT/bt-hci.bin"
 	cp build/bt-hci/zephyr/zephyr.elf "$OUT/bt-hci.elf"
 	cp "$FW"/m0-load.py "$OUT/"
+
+	# HCI over shared SRAM to the Linux btbflb driver
+	west build -p -b m1s_dock -d build/bt-shm "$FW/../bt-shm" -- \
+		-DEXTRA_CONF_FILE="$FW/ox64-m0-coproc.conf" \
+		-DEXTRA_DTC_OVERLAY_FILE="$FW/ox64-m0-coproc.overlay"
+	cp build/bt-shm/zephyr/zephyr.bin "$OUT/bl808-m0-bt.bin"
+	cp build/bt-shm/zephyr/zephyr.elf "$OUT/bl808-m0-bt.elf"
 	ls -l "$OUT"
 }
 
