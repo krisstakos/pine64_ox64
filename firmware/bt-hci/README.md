@@ -34,3 +34,20 @@ On the PC:
 
     firmware/bt-hci/hci-probe.py /dev/ttyACM0 115200 --scan 10
     sudo btattach -B /dev/ttyACM0 -P h4 -S 115200   # then bluetoothctl
+
+Board-tested 2026-11-30: HCI_Reset OK, HCI/LMP 12 (5.3), BD_ADDR = Wi-Fi MAC
++ 1, LE scan sees advertisers.
+
+Pitfalls found on the way:
+
+- The boot ROM leaves UART_SWAP_SET set for GPIO12-23, so GPIO14/15 are UART
+  signals 8/9, not 2/3. Zephyr's pinctrl ignored that (patch 0002).
+- The M0 reset bit (GLB_SWRST_CFG2 bit 1) restarts M0 on a change, not on a
+  level; m0-load.py pulses it both ways.
+- /dev/mem on the C906 is cacheable: m0-load.py evicts D0's L1D after the
+  copy, otherwise the image tail never reaches PSRAM.
+- Wi-Fi goes back with a power cycle; `modprobe bflb_wifi` after this image
+  hung the board once.
+
+`debug-console.{conf,overlay}` put a Zephyr console on UART0 instead of HCI
+(for hello_world and the like).

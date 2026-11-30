@@ -1,0 +1,6 @@
+/* Debug: Zephyr console + logs on UART0 (instead of HCI) */
+/ {
+	chosen {
+		zephyr,console = &uart0;
+	};
+};
