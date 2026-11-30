@@ -95,16 +95,23 @@ def main():
         junk[i] = 1
     del junk
 
-    # release: reset vector, clock on, out of reset
+    # release: reset vector, clock on, then a 0 -> 1 edge on the CPU reset
+    # bit (M0 restarts on the rising edge; the bit then stays 1 while it
+    # runs), as drivers/firmware/bflb-m0-fw.c does.
+    boot_vec = pds.rd(PDS_CPU_CORE_CFG14)
     pds.wr(PDS_CPU_CORE_CFG14, FW_ADDR)
-    # The CPU reset bit reads 1 while the Wi-Fi firmware runs normally, and
-    # writing the value it already has does nothing: M0 restarts on a change.
-    # Pulse it both ways and leave it clear, as GLB_Release_CPU does.
     pds.wr(PDS_CPU_CORE_CFG1, pds.rd(PDS_CPU_CORE_CFG1) | (1 << 8))
     time.sleep(0.001)
     v = glb.rd(GLB_SWRST_CFG2)
+    glb.wr(GLB_SWRST_CFG2, v & ~(1 << 1), check=False)
     glb.wr(GLB_SWRST_CFG2, v | (1 << 1), check=False)
-    glb.wr(GLB_SWRST_CFG2, v & ~(1 << 1))
+
+    # M0 fetched its first instruction; put the boot vector back, or a
+    # later reboot restarts M0 into this image instead of the boot ROM
+    # loader and the board never comes back.
+    time.sleep(0.001)
+    if boot_vec != FW_ADDR:
+        pds.wr(PDS_CPU_CORE_CFG14, boot_vec)
 
     print(f"M0 started at {FW_ADDR:#x} ({len(img)} bytes)")
 
