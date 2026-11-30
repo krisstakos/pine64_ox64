@@ -1,0 +1,227 @@
+From 932192113bbf18de6924269420377d7a34a973f9 Mon Sep 17 00:00:00 2001
+From: ox64-dev <ox64-dev@example.invalid>
+Date: Mon, 30 Nov 2026 17:00:50 +0000
+Subject: [PATCH] soc: bflb: bl808: add an M0 coprocessor mode
+
+Let M0 run a Zephyr image that the OS on D0 loads into RAM and starts while
+it keeps running, e.g. Linux on the Pine64 Ox64 loading it into PSRAM and
+releasing M0 from reset, the way the vendor Wi-Fi firmware is started.
+
+With CONFIG_SOC_BL808_M0_COPROC the image:
+- starts at its first byte: no flash offset reset stub,
+- does not halt the D0 and LP cores,
+- does not reprogram the PSRAM TrustZone regions, the MM power domain or
+  the DSP L2 SRAM release,
+- does not touch the PLLs, root clock or bus dividers: the clock driver
+  only ungates UART0, sets the MCU UART clock the way the vendor M0
+  firmware does and starts the M0 machine timer from the live clocks,
+- reads the eFuse shadow registers as loaded by the boot ROM instead of
+  reloading them at RC32M, which would switch the shared root clock,
+- leaves HBN/AON wake sources and brown-out to the OS (no power.c).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/clock_control/clock_control_bl808.c | 41 +++++++++++++++++++++
+ drivers/otp/otp_bflb.c                      | 11 ++++++
+ soc/bflb/bl808/Kconfig                      | 15 ++++++++
+ soc/bflb/bl808/soc.c                        | 16 ++++++--
+ soc/bflb/common/CMakeLists.txt              | 15 ++++++--
+ 5 files changed, 90 insertions(+), 8 deletions(-)
+
+diff --git a/drivers/clock_control/clock_control_bl808.c b/drivers/clock_control/clock_control_bl808.c
+index b7d3f4588..1ae91c158 100644
+--- a/drivers/clock_control/clock_control_bl808.c
++++ b/drivers/clock_control/clock_control_bl808.c
+@@ -2175,11 +2175,52 @@ static int clock_control_bl808_set_rate(const struct device *dev, clock_control_
+ 	return ret;
+ }
+ 
++#ifdef CONFIG_SOC_BL808_M0_COPROC
++/*
++ * The OS on D0 owns the PLLs, the root clock and the bus dividers and its
++ * peripherals run from them: leave them alone and only set up what this
++ * core needs. The MCU UART clock is set the way the vendor M0 firmware sets
++ * it (MCU_PBCLK, no divider).
++ */
++static int clock_control_bl808_init_coproc(const struct device *dev)
++{
++	uint32_t key;
++	uint32_t root;
++
++	key = irq_lock();
++
++	sys_write32(sys_read32(GLB_BASE + GLB_CGEN_CFG1_OFFSET) |
++		    (1U << GLB_CGEN_S1A_UART0_POS),
++		    GLB_BASE + GLB_CGEN_CFG1_OFFSET);
++	clock_control_bl808_uart_set_clock(1, 0, 0);
++
++	root = (sys_read32(HBN_BASE + HBN_GLB_OFFSET) & HBN_ROOT_CLK_SEL_MSK) >>
++	       HBN_ROOT_CLK_SEL_POS;
++	if (root & 0x2) {
++		clock_control_bl808_set_machine_timer_clock(
++			1, 1, clock_control_bl808_mtimer_get_fclk_src_div(dev));
++	} else {
++		clock_control_bl808_set_machine_timer_clock(
++			1, 0, clock_control_bl808_mtimer_get_xclk_src_div(dev));
++	}
++
++	clock_bflb_settle();
++
++	irq_unlock(key);
++
++	return 0;
++}
++#endif
++
+ static int clock_control_bl808_init(const struct device *dev)
+ {
+ 	int ret;
+ 	uint32_t key;
+ 
++#ifdef CONFIG_SOC_BL808_M0_COPROC
++	return clock_control_bl808_init_coproc(dev);
++#endif
++
+ 	key = irq_lock();
+ 
+ 	ret = clock_control_bl808_update_clocks(dev);
+diff --git a/drivers/otp/otp_bflb.c b/drivers/otp/otp_bflb.c
+index b251afe0e..5e8400803 100644
+--- a/drivers/otp/otp_bflb.c
++++ b/drivers/otp/otp_bflb.c
+@@ -171,10 +171,19 @@ static void efuse_bflb_cache(const struct device *dev)
+ 
+ 	old_clock_root = clock_bflb_get_root_clock();
+ 
++#ifdef CONFIG_SOC_BL808_M0_COPROC
++	/*
++	 * The boot ROM loaded the eFuse shadow registers long ago, and the
++	 * root clock is shared with the OS running on D0: read them as they
++	 * are instead of reloading at RC32M.
++	 */
++	ARG_UNUSED(old_clock_root);
++#else
+ 	clock_bflb_set_root_clock(BFLB_MAIN_CLOCK_RC32M);
+ 	clock_bflb_settle();
+ 
+ 	efuse_bflb_efuse_read(dev);
++#endif
+ 	/* reads *must* be 32-bits aligned AND does not work with the method memcpy uses */
+ 	for (int i = 0; i < config->size / sizeof(uint32_t); i++) {
+ 		tmp = sys_read32(config->addr + i * 4);
+@@ -184,8 +193,10 @@ static void efuse_bflb_cache(const struct device *dev)
+ 		data->cache[i * sizeof(uint32_t) + 0] = (tmp & 0x000000FFU);
+ 	}
+ 
++#ifndef CONFIG_SOC_BL808_M0_COPROC
+ 	clock_bflb_set_root_clock(old_clock_root);
+ 	clock_bflb_settle();
++#endif
+ 	data->cached = true;
+ 
+ 	irq_unlock(key);
+diff --git a/soc/bflb/bl808/Kconfig b/soc/bflb/bl808/Kconfig
+index 35d2e0a6f..dd2724c27 100644
+--- a/soc/bflb/bl808/Kconfig
++++ b/soc/bflb/bl808/Kconfig
+@@ -18,3 +18,18 @@ config SOC_SERIES_BL808
+ 	imply FPU
+ 	imply REGULATOR
+ 	imply XIP
++
++config SOC_BL808_M0_COPROC
++	bool "M0 image started by an operating system running on D0"
++	depends on SOC_SERIES_BL808
++	help
++	  Build an M0 image that another core loads into RAM and starts while
++	  it keeps running, for example Linux on D0 loading it into PSRAM and
++	  releasing M0 from reset.
++
++	  The image does not halt the D0 and LP cores, does not reprogram the
++	  PLLs, root clocks, PSRAM, TrustZone regions or multimedia memories
++	  that the other side already set up, and does not contain the flash
++	  offset reset stub: execution starts at the first byte of the image.
++	  Only M0-local state (caches, sysmap, PMP, machine timer), the BLE
++	  exchange memory, the RF clock gate and the MCU UART clock are set.
+diff --git a/soc/bflb/bl808/soc.c b/soc/bflb/bl808/soc.c
+index 90fcda2e3..0ad7542d0 100644
+--- a/soc/bflb/bl808/soc.c
++++ b/soc/bflb/bl808/soc.c
+@@ -343,7 +343,10 @@ void soc_prep_hook(void)
+ {
+ 	uint32_t tmp;
+ 
+-	tzc_sec_psram_init();
++	if (!IS_ENABLED(CONFIG_SOC_BL808_M0_COPROC)) {
++		/* The OS on D0 already owns and configured the PSRAM regions */
++		tzc_sec_psram_init();
++	}
+ 	pmp_init();
+ 
+ 	tmp = sys_read32(GLB_BASE + GLB_SRAM_CFG3_OFFSET);
+@@ -365,7 +368,9 @@ void soc_early_init_hook(void)
+ {
+ 	uint32_t key = irq_lock();
+ 
+-	soc_bl808_halt_secondary_cores();
++	if (!IS_ENABLED(CONFIG_SOC_BL808_M0_COPROC)) {
++		soc_bl808_halt_secondary_cores();
++	}
+ 	system_sysmap_init();
+ 
+ #if defined(CONFIG_BFLB_PHYRF)
+@@ -379,8 +384,11 @@ void soc_early_init_hook(void)
+ 
+ 	sys_cache_data_flush_all();
+ 	sys_cache_instr_invd_all();
+-	mm_system_power_on();
+-	dsp_l2sram_init();
++	if (!IS_ENABLED(CONFIG_SOC_BL808_M0_COPROC)) {
++		/* D0 is running and uses the MM domain and its memories */
++		mm_system_power_on();
++		dsp_l2sram_init();
++	}
+ 
+ 	irq_unlock(key);
+ }
+diff --git a/soc/bflb/common/CMakeLists.txt b/soc/bflb/common/CMakeLists.txt
+index dc5c6181b..07a6d5418 100644
+--- a/soc/bflb/common/CMakeLists.txt
++++ b/soc/bflb/common/CMakeLists.txt
+@@ -16,22 +16,29 @@ endif()
+ 
+ if(CONFIG_SOC_SERIES_BL61X OR CONFIG_SOC_SERIES_BL808 OR CONFIG_SOC_SERIES_BL616CL)
+   zephyr_include_directories(thead)
+-  zephyr_sources(
++  zephyr_sources_ifndef(CONFIG_SOC_BL808_M0_COPROC
+     thead/sf_offset.S
+   )
+ endif()
+ 
+-# Add offset change as the very first code in ROM
+-zephyr_linker_sources(ROM_START SORT_KEY "0x0bflb" sf_offset.ld)
++# Add offset change as the very first code in ROM. An M0 coprocessor image
++# is loaded to RAM by the other core and entered at its first byte instead.
++if(NOT CONFIG_SOC_BL808_M0_COPROC)
++  zephyr_linker_sources(ROM_START SORT_KEY "0x0bflb" sf_offset.ld)
++endif()
+ 
+ # Moves heaps and net packet pools to the regions chosen as bflb,heap-ram-early/late
+ zephyr_linker_sources(RAM_SECTIONS heap_ram.ld)
+ 
+ zephyr_sources(
+-  power.c
+   checks.c
+ )
+ 
++# HBN/AON wake sources and brown-out belong to the OS on D0 in a coprocessor
++zephyr_sources_ifndef(CONFIG_SOC_BL808_M0_COPROC
++  power.c
++)
++
+ zephyr_sources_ifdef(CONFIG_REBOOT
+   reboot.c
+ )
+-- 
+2.43.0
+

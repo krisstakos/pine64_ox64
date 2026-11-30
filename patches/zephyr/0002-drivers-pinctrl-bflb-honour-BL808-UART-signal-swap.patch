@@ -1,0 +1,39 @@
+From 4efce78705d647c8c4296daba78481752ce1a909 Mon Sep 17 00:00:00 2001
+From: ox64 <ox64@localhost>
+Date: Mon, 30 Nov 2026 18:22:30 +0000
+Subject: [PATCH] drivers: pinctrl: bflb: honour BL808 UART signal swap
+
+GLB_PARM_CFG0 UART_SWAP_SET has a bit per 12-pad group; when set, the
+group's pads use the other half of the 12 UART signals. The Ox64 boot ROM
+leaves GPIO12-23 swapped, so routing UART0 to signals 2/3 for GPIO14/15
+disconnects them; the Wi-Fi firmware uses signals 8/9.
+---
+ drivers/pinctrl/pinctrl_bflb_bl61x_808.c | 12 ++++++++++++
+ 1 file changed, 12 insertions(+)
+
+diff --git a/drivers/pinctrl/pinctrl_bflb_bl61x_808.c b/drivers/pinctrl/pinctrl_bflb_bl61x_808.c
+index 163ef0f04..ac72f1b48 100644
+--- a/drivers/pinctrl/pinctrl_bflb_bl61x_808.c
++++ b/drivers/pinctrl/pinctrl_bflb_bl61x_808.c
+@@ -33,6 +33,18 @@ void pinctrl_bflb_configure_uart(uint8_t pin, uint8_t func)
+ 
+ 	sig = pin % 12;
+ 
++#if defined(CONFIG_SOC_SERIES_BL808)
++	/* GLB_PARM_CFG0 UART_SWAP_SET has one bit per 12-pad group; a set bit
++	 * moves the group's pads to the other half of the 12 UART signals
++	 * (GPIO14 -> signal 8 instead of 2). The boot ROM leaves the
++	 * GPIO12-23 group swapped on the Ox64.
++	 */
++	if (sys_read32(GLB_BASE + GLB_PARM_CFG0_OFFSET) &
++	    BIT(GLB_UART_SWAP_SET_POS + pin / 12)) {
++		sig = (sig + 6) % 12;
++	}
++#endif
++
+ 	if (sig < 8) {
+ 		sig_pos = sig << 2;
+ 
+-- 
+2.43.0
+
