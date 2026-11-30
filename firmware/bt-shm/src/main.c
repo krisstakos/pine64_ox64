@@ -10,9 +10,12 @@
  *   record = le32 length + H4 packet (type byte first), padded to 4;
  *   length 0xffffffff = continue at offset 0; one word always kept free.
  *
- * Doorbells: IPC channel 2 (bits 6..8 = reset, write, read). D0 rings us in
- * the M0 IPC block (0x2000a800, CLIC IRQ 19); we ring D0 in its block
- * (0x30005020, D0 IRQ 54).
+ * Doorbells: IPC channel 2 (bits 6..8 = reset, write, read). Each IPC block
+ * has two directions: a write to +0x00 latches in the status at +0x24
+ * (ack +0x28, unmask +0x2c), a write to +0x20 latches at +0x04. D0 rings
+ * us by writing IPC0 (0x2000a800) +0x00, so our side is IPC0 +0x20..+0x30
+ * (CLIC IRQ 19); we ring D0 by writing IPC2 (0x30005000) +0x00, which D0
+ * sees at IPC2 +0x24 (D0 IRQ 54). Board-probed, matches the Wi-Fi image.
  *
  * The window is accessed through the uncached 0x22xxxxxx alias.
  */
@@ -43,10 +46,10 @@
 #define REC_WRAP	0xffffffffU
 #define REC_MAX		(RING_SIZE / 2)
 
-#define IPC_M0_BASE	0x2000a800UL	/* our block: D0 rings us here */
-#define IPC_D0_BASE	0x30005020UL	/* D0's block: we ring it here */
-#define IPC_ISWR	0x00
-#define IPC_IRSRR	0x04
+#define IPC_M0_BASE	0x2000a820UL	/* our status/ack/unmask (IPC0 hi half) */
+#define IPC_D0_BASE	0x30005000UL	/* write +0 to ring D0 (IPC2 lo half) */
+#define IPC_ISWR	0x00	/* in IPC_D0_BASE */
+#define IPC_IRSRR	0x04	/* this and below: in IPC_M0_BASE */
 #define IPC_ICR		0x08
 #define IPC_IUSR	0x0c
 #define IPC_IUCR	0x10
@@ -61,7 +64,7 @@ static K_SEM_DEFINE(d2m_sem, 0, 1);	/* D0 produced */
 static K_SEM_DEFINE(m2d_sem, 0, 1);	/* D0 consumed */
 static K_FIFO_DEFINE(rx_queue);		/* controller -> host */
 
-static K_THREAD_STACK_DEFINE(d2m_stack, 1024);
+static K_THREAD_STACK_DEFINE(d2m_stack, 2048);
 static struct k_thread d2m_thread;
 
 static inline uint32_t shm_rd(uint32_t off)

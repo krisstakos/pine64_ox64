@@ -17,10 +17,12 @@ import os
 import select
 import struct
 import sys
+import threading
 import time
 
 AF_BLUETOOTH, SOCK_RAW, BTPROTO_HCI = 31, 3, 1
-HCI_CHANNEL_RAW, HCI_CHANNEL_USER = 0, 1
+HCI_CHANNEL_RAW, HCI_CHANNEL_USER, HCI_CHANNEL_MONITOR = 0, 1, 2
+HCI_DEV_NONE = 0xFFFF
 HCIDEVUP, HCIDEVDOWN, HCIGETDEVINFO = 0x400448C9, 0x400448CA, 0x800448D3
 
 libc = ctypes.CDLL(None, use_errno=True)
@@ -110,6 +112,35 @@ def le_scan(fd, seconds):
         print(f"  {a}  {rssi} dBm")
 
 
+MON_OPS = {0: "new", 1: "del", 2: "cmd", 3: "evt", 4: "acl-tx", 5: "acl-rx",
+           6: "sco-tx", 7: "sco-rx", 8: "open", 9: "close"}
+
+
+def monitor(fd, stop):
+    """Print the kernel's HCI traffic (like btmon) until stop is set."""
+    while not stop.is_set():
+        r, _, _ = select.select([fd], [], [], 0.2)
+        if not r:
+            continue
+        pkt = os.read(fd, 1100)
+        op, idx, ln = struct.unpack_from("<HHH", pkt)
+        d = pkt[6:6 + ln]
+        if op == 2:
+            print(f"  > cmd {struct.unpack_from('<H', d)[0]:#06x} "
+                  f"{d[3:].hex()[:40]}")
+        elif op == 3:
+            if d[0] == 0x0E:
+                print(f"  < cmd-complete {struct.unpack_from('<H', d, 3)[0]:#06x}"
+                      f" status {d[5]:#04x} {d[6:].hex()[:40]}")
+            elif d[0] == 0x0F:
+                print(f"  < cmd-status {struct.unpack_from('<H', d, 4)[0]:#06x}"
+                      f" status {d[2]:#04x}")
+            else:
+                print(f"  < evt {d[0]:#04x} {d[2:].hex()[:40]}")
+        elif op in MON_OPS and op > 3:
+            print(f"  {MON_OPS[op]} hci{idx} {d.hex()[:40]}")
+
+
 def main():
     args = sys.argv[1:]
     dev, scan = 0, 0
@@ -119,18 +150,29 @@ def main():
         scan = int(args[1])
 
     ctl = hci_socket()
+    mon = hci_socket(HCI_DEV_NONE, HCI_CHANNEL_MONITOR)
+    stop = threading.Event()
+    th = threading.Thread(target=monitor, args=(mon, stop))
+    th.start()
     t = time.monotonic()
     try:
         check(libc.ioctl(ctl, HCIDEVUP, dev))
+        print(f"hci{dev} up in {time.monotonic() - t:.2f} s")
     except OSError as e:
         if e.errno != errno.EALREADY:
-            sys.exit(f"HCIDEVUP: {e}")
-    print(f"hci{dev} up in {time.monotonic() - t:.2f} s")
+            print(f"HCIDEVUP: {e}")
+    time.sleep(0.5)
+    stop.set()
+    th.join()
+    os.close(mon)
     info = dev_info(ctl, dev)
     print(f"  {info['name']} {info['bdaddr']} flags {info['flags']:#x} "
           f"acl {info['acl_mtu']}x{info['acl_pkts']}")
     print(f"  stats {info['stats']}")
-    check(libc.ioctl(ctl, HCIDEVDOWN, dev))
+    try:
+        check(libc.ioctl(ctl, HCIDEVDOWN, dev))
+    except OSError as e:
+        print(f"HCIDEVDOWN: {e}")
 
     fd = hci_socket(dev, HCI_CHANNEL_USER)
     st = cmd(fd, 0x03, 0x0003)
