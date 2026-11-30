@@ -1,0 +1,41 @@
+From 3a4d5d203bfbf3e9094bc1428931f341e0296ae2 Mon Sep 17 00:00:00 2001
+From: ox64-dev <ox64-dev@example.invalid>
+Date: Sun, 29 Nov 2026 22:06:04 +0000
+Subject: [PATCH 3/5] fixup! riscv: dts: bouffalolab: add BL808 MM_GLB and
+ BLAI-100 NPU
+
+Add the MM_MISC syscon and point the NPU node at it. (Squash; the
+subject becomes "add BL808 MM_GLB, MM_MISC and BLAI-100 NPU".)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ arch/riscv/boot/dts/bouffalolab/bl808.dtsi | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/arch/riscv/boot/dts/bouffalolab/bl808.dtsi b/arch/riscv/boot/dts/bouffalolab/bl808.dtsi
+index cf2aeba24ce6..9b7aaaa543e5 100644
+--- a/arch/riscv/boot/dts/bouffalolab/bl808.dtsi
++++ b/arch/riscv/boot/dts/bouffalolab/bl808.dtsi
+@@ -113,6 +113,11 @@ sdhci0: sdhci@20060000 {
+ 			status = "disabled";
+ 		};
+ 
++		mm_misc: syscon@30000000 {
++			compatible = "bflb,bl808-mm-misc", "syscon";
++			reg = <0x30000000 0x200>;
++		};
++
+ 		/*
+ 		ipclic: mailbox@30005000 {
+ 			compatible = "bflb,bl808-ipc";
+@@ -138,6 +143,7 @@ npu: npu@30024000 {
+ 			reg = <0x30024000 0x200>;
+ 			interrupts = <55 IRQ_TYPE_LEVEL_HIGH>;
+ 			bflb,mm-glb = <&mm_glb>;
++			bflb,mm-misc = <&mm_misc>;
+ 		};
+ 
+ 		m0ic: mcu-interrupt-controller@20000050 {
+-- 
+2.43.0
+

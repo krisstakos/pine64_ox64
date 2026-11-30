@@ -1,0 +1,685 @@
+From 3236894b55bc9474cf08902cafd4ddbcab3295cf Mon Sep 17 00:00:00 2001
+From: ox64-dev <ox64-dev@example.invalid>
+Date: Sun, 29 Nov 2026 22:06:15 +0000
+Subject: [PATCH 5/5] misc: bflb-npu: Remove the BLAI-100 bring-up driver
+
+drivers/accel/blai drives the NPU now and binds the same compatible.
+(Not for upstream: the bring-up driver was never meant to be submitted.
+Drop it together with its commit when the series is cleaned up.)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/misc/Kconfig    |  18 --
+ drivers/misc/Makefile   |   1 -
+ drivers/misc/bflb-npu.c | 618 ----------------------------------------
+ 3 files changed, 637 deletions(-)
+ delete mode 100644 drivers/misc/bflb-npu.c
+
+diff --git a/drivers/misc/Kconfig b/drivers/misc/Kconfig
+index e96c54740463..c40e89cc5724 100644
+--- a/drivers/misc/Kconfig
++++ b/drivers/misc/Kconfig
+@@ -175,24 +175,6 @@ config SMPRO_ERRMON
+ 	  To compile this driver as a module, say M here. The driver will be
+ 	  called smpro-errmon.
+ 
+-config BFLB_NPU
+-	tristate "Bouffalo Lab BL808 NPU bring-up driver"
+-	depends on ARCH_BOUFFALOLAB || COMPILE_TEST
+-	depends on HAS_DMA && DEBUG_FS
+-	select MFD_SYSCON
+-	help
+-	  Bring-up driver for the BLAI-100 neural network co-processor of
+-	  the Bouffalo Lab BL808 SoC. It takes the NPU out of reset, counts
+-	  its interrupts and exposes its registers and a DMA scratch buffer
+-	  in debugfs, so that the undocumented hardware can be explored. It
+-	  cannot run networks.
+-
+-	  The NPU is a bus master: starting it with bad addresses can
+-	  corrupt any memory. Say N unless you are exploring the hardware.
+-
+-	  This driver can also be built as a module. If so, the module
+-	  will be called bflb-npu.
+-
+ config SMPRO_MISC
+ 	tristate "Ampere Computing SMPro miscellaneous driver"
+ 	depends on MFD_SMPRO || COMPILE_TEST
+diff --git a/drivers/misc/Makefile b/drivers/misc/Makefile
+index 29c907833ebe..7cc3d615d37a 100644
+--- a/drivers/misc/Makefile
++++ b/drivers/misc/Makefile
+@@ -22,7 +22,6 @@ obj-$(CONFIG_SENSORS_BH1770)	+= bh1770glc.o
+ obj-$(CONFIG_ENCLOSURE_SERVICES) += enclosure.o
+ obj-$(CONFIG_KGDB_TESTS)	+= kgdbts.o
+ obj-$(CONFIG_SMPRO_ERRMON)	+= smpro-errmon.o
+-obj-$(CONFIG_BFLB_NPU)		+= bflb-npu.o
+ obj-$(CONFIG_SMPRO_MISC)	+= smpro-misc.o
+ obj-$(CONFIG_CS5535_MFGPT)	+= cs5535-mfgpt.o
+ obj-$(CONFIG_GEHC_ACHC)		+= gehc-achc.o
+diff --git a/drivers/misc/bflb-npu.c b/drivers/misc/bflb-npu.c
+deleted file mode 100644
+index fa1abf7d69b7..000000000000
+--- a/drivers/misc/bflb-npu.c
++++ /dev/null
+@@ -1,618 +0,0 @@
+-// SPDX-License-Identifier: GPL-2.0-only
+-/*
+- * Bouffalo Lab BL808 BLAI-100 NPU bring-up driver
+- *
+- * The BL808 multimedia subsystem has a neural network co-processor, the
+- * BLAI-100. Bouffalo Lab has not published its programming model. What is
+- * known:
+- * - Its clock ("CNN clock") and software reset are in MM_GLB. The vendor
+- *   SDK (bl808_glb.c, mm_glb_reg.h) programs them.
+- * - Its register block is at 0x30024000 and its interrupt is D0 IRQ 39
+- *   (PLIC 55). Register names come from a community SVD file
+- *   (suitable-pac-bl808, svd/peripherals/npu.xml), so treat them as
+- *   unverified.
+- * - It is started with base addresses for an instruction stream, weights,
+- *   biases and image data. The instruction and data formats are unknown.
+- *
+- * So this driver does not run networks. It brings the block out of reset,
+- * handles its interrupt, and exposes it through debugfs, so that the
+- * register map can be checked on real hardware:
+- *
+- *   /sys/kernel/debug/bflb-npu/<dev>/regs     register dump (read)
+- *   /sys/kernel/debug/bflb-npu/<dev>/status   interrupt count, timing
+- *   /sys/kernel/debug/bflb-npu/<dev>/control  write: start, stop, resume,
+- *                                             clear, reset, wait (block until
+- *                                             the interrupt after the last
+- *                                             start/resume, max 1 s)
+- *   /sys/kernel/debug/bflb-npu/<dev>/poke     write "<offset> <value>"; the
+- *                                             value may be "scratch+<off>"
+- *   /sys/kernel/debug/bflb-npu/<dev>/scratch  DMA buffer the NPU can reach;
+- *                                             read, write or mmap. With the
+- *                                             default cached buffer, start and
+- *                                             resume write the CPU cache back
+- *                                             and wait invalidates it.
+- *
+- * Warning: the NPU is a bus master. Pointing its address registers outside
+- * the scratch buffer and starting it can corrupt any memory.
+- */
+-
+-#include <linux/bitfield.h>
+-#include <linux/debugfs.h>
+-#include <linux/delay.h>
+-#include <linux/dma-mapping.h>
+-#include <linux/interrupt.h>
+-#include <linux/io.h>
+-#include <linux/ktime.h>
+-#include <linux/mfd/syscon.h>
+-#include <linux/mod_devicetable.h>
+-#include <linux/module.h>
+-#include <linux/platform_device.h>
+-#include <linux/regmap.h>
+-#include <linux/seq_file.h>
+-#include <linux/spinlock.h>
+-#include <linux/string.h>
+-#include <linux/wait.h>
+-
+-/* NPU registers (names from the community SVD) */
+-#define BLAI_GENERAL_CFG	0x00
+-#define  BLAI_IMGI_UNSGN	BIT(0)
+-#define  BLAI_IMG_IN_MODE	GENMASK(9, 8)
+-#define  BLAI_FTABLE_IDX_BASE	GENMASK(21, 16)
+-#define  BLAI_FTABLE_DAT_BASE	GENMASK(29, 24)
+-#define  BLAI_AXI_W_IDLE	BIT(30)
+-#define  BLAI_AXI_R_IDLE	BIT(31)
+-#define BLAI_INT_CFG		0x04
+-#define  BLAI_START		BIT(0)
+-#define  BLAI_STOP		BIT(1)
+-#define  BLAI_RESUME		BIT(2)
+-#define  BLAI_INT_CLR		BIT(8)
+-#define  BLAI_INT_STS		BIT(9)
+-#define  BLAI_RELU_N		GENMASK(20, 16)
+-#define BLAI_WEIGHT_ADDR	0x10
+-#define BLAI_BIAS_ADDR		0x14
+-#define BLAI_INST_ADDR		0x18
+-#define BLAI_DM0_ADDR		0x1c
+-#define BLAI_DM1_ADDR		0x20
+-#define BLAI_TF_CFG0		0x24
+-#define  BLAI_TENFLOW_EN	BIT(31)
+-#define BLAI_ACT_TABLE		0x100
+-#define BLAI_ACT_TABLE_WORDS	64
+-#define BLAI_REG_SIZE		0x200
+-
+-/*
+- * Reset values read on an Ox64 after a CNN reset pulse (the community SVD
+- * has IMGI_UNSGN = 0). The AXI idle status bits are left out; they read 1
+- * when the block is idle. INT_CFG resets to RELU_N = 6.
+- */
+-#define BLAI_GENERAL_CFG_RESET	0x07050001
+-#define BLAI_INT_CFG_RESET	0x00060000
+-
+-/* MM_GLB registers (vendor SDK mm_glb_reg.h) */
+-#define MM_GLB_MM_CLK_CPU	0x04
+-#define  MM_GLB_CNN_CLK_DIV_EN	BIT(8)
+-#define  MM_GLB_CNN_CLK_SEL	GENMASK(10, 9)
+-#define  MM_GLB_CNN_CLK_DIV	GENMASK(14, 12)
+-#define MM_GLB_SW_RESET_CODEC_SUB 0x4c
+-#define  MM_GLB_SWRST_CNN	BIT(4)
+-
+-static unsigned int scratch_kb = 64;
+-module_param(scratch_kb, uint, 0444);
+-MODULE_PARM_DESC(scratch_kb, "Size of the debugfs DMA scratch buffer in KiB");
+-
+-static bool scratch_cached = true;
+-module_param(scratch_cached, bool, 0444);
+-MODULE_PARM_DESC(scratch_cached,
+-		 "Map the scratch buffer cached and sync it by hand (default), instead of a coherent (uncached) mapping");
+-
+-struct bflb_npu {
+-	struct device *dev;
+-	void __iomem *base;
+-	struct regmap *mm_glb;
+-	struct dentry *debugfs;
+-
+-	void *scratch;
+-	dma_addr_t scratch_dma;
+-	size_t scratch_size;
+-	bool scratch_cached;
+-
+-	spinlock_t lock;	/* protects the fields below */
+-	u64 irq_count;
+-	u64 wait_target;	/* irq_count expected after start/resume */
+-	wait_queue_head_t wq;
+-	u64 spurious_count;
+-	u32 last_int_cfg;
+-	ktime_t last_start;
+-	ktime_t last_irq;
+-};
+-
+-static struct dentry *bflb_npu_debugfs_root;
+-
+-static const struct {
+-	const char *name;
+-	unsigned int offset;
+-} bflb_npu_regs[] = {
+-	{ "GENERAL_CFG", BLAI_GENERAL_CFG },
+-	{ "INT_CFG",     BLAI_INT_CFG },
+-	{ "WEIGHT_ADDR", BLAI_WEIGHT_ADDR },
+-	{ "BIAS_ADDR",   BLAI_BIAS_ADDR },
+-	{ "INST_ADDR",   BLAI_INST_ADDR },
+-	{ "DM0_ADDR",    BLAI_DM0_ADDR },
+-	{ "DM1_ADDR",    BLAI_DM1_ADDR },
+-	{ "TF_CFG0",     BLAI_TF_CFG0 },
+-};
+-
+-/*
+- * INT_CFG mixes self-clearing command bits with the r/w RELU_N field. Write
+- * a command without changing RELU_N.
+- */
+-static void bflb_npu_command(struct bflb_npu *npu, u32 cmd)
+-{
+-	u32 val = readl(npu->base + BLAI_INT_CFG) & BLAI_RELU_N;
+-
+-	writel(val | cmd, npu->base + BLAI_INT_CFG);
+-}
+-
+-static int bflb_npu_reset(struct bflb_npu *npu)
+-{
+-	int ret;
+-
+-	/* The vendor SDK pulses the bit 0 -> 1 -> 0; 1 holds the reset. */
+-	ret = regmap_clear_bits(npu->mm_glb, MM_GLB_SW_RESET_CODEC_SUB,
+-				MM_GLB_SWRST_CNN);
+-	if (ret)
+-		return ret;
+-	ret = regmap_set_bits(npu->mm_glb, MM_GLB_SW_RESET_CODEC_SUB,
+-			      MM_GLB_SWRST_CNN);
+-	if (ret)
+-		return ret;
+-	udelay(1);
+-	return regmap_clear_bits(npu->mm_glb, MM_GLB_SW_RESET_CODEC_SUB,
+-				 MM_GLB_SWRST_CNN);
+-}
+-
+-static irqreturn_t bflb_npu_irq(int irq, void *data)
+-{
+-	struct bflb_npu *npu = data;
+-	u32 val = readl(npu->base + BLAI_INT_CFG);
+-
+-	spin_lock(&npu->lock);
+-	if (!(val & BLAI_INT_STS)) {
+-		npu->spurious_count++;
+-		spin_unlock(&npu->lock);
+-		return IRQ_NONE;
+-	}
+-	npu->irq_count++;
+-	npu->last_int_cfg = val;
+-	npu->last_irq = ktime_get();
+-	spin_unlock(&npu->lock);
+-	wake_up(&npu->wq);
+-
+-	writel((val & BLAI_RELU_N) | BLAI_INT_CLR, npu->base + BLAI_INT_CFG);
+-
+-	return IRQ_HANDLED;
+-}
+-
+-static int bflb_npu_regs_show(struct seq_file *s, void *unused)
+-{
+-	struct bflb_npu *npu = s->private;
+-	unsigned int i, clk;
+-	u32 val;
+-
+-	for (i = 0; i < ARRAY_SIZE(bflb_npu_regs); i++)
+-		seq_printf(s, "%-12s [0x%03x] 0x%08x\n", bflb_npu_regs[i].name,
+-			   bflb_npu_regs[i].offset,
+-			   readl(npu->base + bflb_npu_regs[i].offset));
+-
+-	val = readl(npu->base + BLAI_GENERAL_CFG);
+-	seq_printf(s, "  imgi_unsgn=%lu img_in_mode=%lu ftable_idx_base=0x%lx ftable_dat_base=0x%lx axi_w_idle=%lu axi_r_idle=%lu\n",
+-		   FIELD_GET(BLAI_IMGI_UNSGN, val),
+-		   FIELD_GET(BLAI_IMG_IN_MODE, val),
+-		   FIELD_GET(BLAI_FTABLE_IDX_BASE, val),
+-		   FIELD_GET(BLAI_FTABLE_DAT_BASE, val),
+-		   FIELD_GET(BLAI_AXI_W_IDLE, val),
+-		   FIELD_GET(BLAI_AXI_R_IDLE, val));
+-	val = readl(npu->base + BLAI_INT_CFG);
+-	seq_printf(s, "  int_sts=%lu relu_n=%lu\n",
+-		   FIELD_GET(BLAI_INT_STS, val), FIELD_GET(BLAI_RELU_N, val));
+-
+-	seq_puts(s, "ACT_TABLE    [0x100]");
+-	for (i = 0; i < BLAI_ACT_TABLE_WORDS; i++) {
+-		if (i % 8 == 0)
+-			seq_printf(s, "\n  %02x:", i * 4);
+-		seq_printf(s, " %08x", readl(npu->base + BLAI_ACT_TABLE + i * 4));
+-	}
+-	seq_putc(s, '\n');
+-
+-	if (!regmap_read(npu->mm_glb, MM_GLB_MM_CLK_CPU, &clk))
+-		seq_printf(s, "MM_GLB MM_CLK_CPU 0x%08x: cnn_clk_div_en=%lu cnn_clk_sel=%lu (0=160M 1=240M 2/3=320M) cnn_clk_div=%lu\n",
+-			   clk, FIELD_GET(MM_GLB_CNN_CLK_DIV_EN, clk),
+-			   FIELD_GET(MM_GLB_CNN_CLK_SEL, clk),
+-			   FIELD_GET(MM_GLB_CNN_CLK_DIV, clk));
+-	if (!regmap_read(npu->mm_glb, MM_GLB_SW_RESET_CODEC_SUB, &clk))
+-		seq_printf(s, "MM_GLB SW_RESET_CODEC_SUB 0x%08x: swrst_cnn=%lu\n",
+-			   clk, FIELD_GET(MM_GLB_SWRST_CNN, clk));
+-
+-	return 0;
+-}
+-DEFINE_SHOW_ATTRIBUTE(bflb_npu_regs);
+-
+-static int bflb_npu_status_show(struct seq_file *s, void *unused)
+-{
+-	struct bflb_npu *npu = s->private;
+-	unsigned long flags;
+-	u64 count, spurious;
+-	ktime_t start, irq;
+-	u32 int_cfg;
+-
+-	spin_lock_irqsave(&npu->lock, flags);
+-	count = npu->irq_count;
+-	spurious = npu->spurious_count;
+-	int_cfg = npu->last_int_cfg;
+-	start = npu->last_start;
+-	irq = npu->last_irq;
+-	spin_unlock_irqrestore(&npu->lock, flags);
+-
+-	seq_printf(s, "irq_count: %llu\n", count);
+-	seq_printf(s, "spurious_irqs: %llu\n", spurious);
+-	seq_printf(s, "last_int_cfg: 0x%08x\n", int_cfg);
+-	if (start && irq > start)
+-		seq_printf(s, "last_start_to_irq_ns: %lld\n",
+-			   ktime_to_ns(ktime_sub(irq, start)));
+-	else
+-		seq_puts(s, "last_start_to_irq_ns: none\n");
+-	seq_printf(s, "scratch_dma: %pad\n", &npu->scratch_dma);
+-	seq_printf(s, "scratch_size: %zu\n", npu->scratch_size);
+-	seq_printf(s, "scratch_cached: %d\n", npu->scratch_cached);
+-
+-	return 0;
+-}
+-DEFINE_SHOW_ATTRIBUTE(bflb_npu_status);
+-
+-static void bflb_npu_scratch_for_device(struct bflb_npu *npu)
+-{
+-	if (npu->scratch && npu->scratch_cached)
+-		dma_sync_single_for_device(npu->dev, npu->scratch_dma,
+-					   npu->scratch_size, DMA_BIDIRECTIONAL);
+-}
+-
+-static void bflb_npu_scratch_for_cpu(struct bflb_npu *npu)
+-{
+-	if (npu->scratch && npu->scratch_cached)
+-		dma_sync_single_for_cpu(npu->dev, npu->scratch_dma,
+-					npu->scratch_size, DMA_BIDIRECTIONAL);
+-}
+-
+-static ssize_t bflb_npu_control_write(struct file *file,
+-				      const char __user *ubuf,
+-				      size_t len, loff_t *ppos)
+-{
+-	struct bflb_npu *npu = file->private_data;
+-	unsigned long flags;
+-	char buf[16];
+-	int ret = 0;
+-
+-	if (len >= sizeof(buf))
+-		return -EINVAL;
+-	if (copy_from_user(buf, ubuf, len))
+-		return -EFAULT;
+-	buf[len] = '\0';
+-	strim(buf);
+-
+-	if (!strcmp(buf, "start") || !strcmp(buf, "resume")) {
+-		spin_lock_irqsave(&npu->lock, flags);
+-		npu->last_start = ktime_get();
+-		npu->wait_target = npu->irq_count + 1;
+-		spin_unlock_irqrestore(&npu->lock, flags);
+-		bflb_npu_scratch_for_device(npu);
+-		bflb_npu_command(npu, buf[0] == 's' ? BLAI_START : BLAI_RESUME);
+-	} else if (!strcmp(buf, "wait")) {
+-		long left;
+-
+-		left = wait_event_interruptible_timeout(npu->wq,
+-				READ_ONCE(npu->irq_count) >= READ_ONCE(npu->wait_target),
+-				HZ);
+-		if (left < 0)
+-			return left;
+-		bflb_npu_scratch_for_cpu(npu);
+-		if (!left)
+-			return -ETIMEDOUT;
+-	} else if (!strcmp(buf, "stop")) {
+-		bflb_npu_command(npu, BLAI_STOP);
+-	} else if (!strcmp(buf, "clear")) {
+-		bflb_npu_command(npu, BLAI_INT_CLR);
+-	} else if (!strcmp(buf, "reset")) {
+-		ret = bflb_npu_reset(npu);
+-	} else {
+-		return -EINVAL;
+-	}
+-
+-	return ret ?: len;
+-}
+-
+-static const struct file_operations bflb_npu_control_fops = {
+-	.owner = THIS_MODULE,
+-	.open = simple_open,
+-	.write = bflb_npu_control_write,
+-	.llseek = noop_llseek,
+-};
+-
+-static ssize_t bflb_npu_poke_write(struct file *file, const char __user *ubuf,
+-				   size_t len, loff_t *ppos)
+-{
+-	struct bflb_npu *npu = file->private_data;
+-	char buf[64], *p, *off_str, *val_str;
+-	unsigned long long val;
+-	unsigned int off;
+-	int ret;
+-
+-	if (len >= sizeof(buf))
+-		return -EINVAL;
+-	if (copy_from_user(buf, ubuf, len))
+-		return -EFAULT;
+-	buf[len] = '\0';
+-
+-	p = strim(buf);
+-	off_str = strsep(&p, " \t");
+-	val_str = p ? skip_spaces(p) : NULL;
+-	if (!val_str || !*val_str)
+-		return -EINVAL;
+-
+-	ret = kstrtouint(off_str, 0, &off);
+-	if (ret)
+-		return ret;
+-	if (off >= BLAI_REG_SIZE || off % 4)
+-		return -EINVAL;
+-
+-	if (str_has_prefix(val_str, "scratch")) {
+-		unsigned long long sub = 0;
+-
+-		val_str += strlen("scratch");
+-		if (*val_str == '+') {
+-			ret = kstrtoull(val_str + 1, 0, &sub);
+-			if (ret)
+-				return ret;
+-		} else if (*val_str) {
+-			return -EINVAL;
+-		}
+-		if (sub >= npu->scratch_size)
+-			return -ERANGE;
+-		val = npu->scratch_dma + sub;
+-	} else {
+-		ret = kstrtoull(val_str, 0, &val);
+-		if (ret)
+-			return ret;
+-	}
+-	if (val > U32_MAX)
+-		return -ERANGE;
+-
+-	writel(val, npu->base + off);
+-
+-	return len;
+-}
+-
+-static const struct file_operations bflb_npu_poke_fops = {
+-	.owner = THIS_MODULE,
+-	.open = simple_open,
+-	.write = bflb_npu_poke_write,
+-	.llseek = noop_llseek,
+-};
+-
+-static ssize_t bflb_npu_scratch_read(struct file *file, char __user *ubuf,
+-				     size_t len, loff_t *ppos)
+-{
+-	struct bflb_npu *npu = file->private_data;
+-
+-	bflb_npu_scratch_for_cpu(npu);
+-	return simple_read_from_buffer(ubuf, len, ppos, npu->scratch,
+-				       npu->scratch_size);
+-}
+-
+-static ssize_t bflb_npu_scratch_write(struct file *file,
+-				      const char __user *ubuf,
+-				      size_t len, loff_t *ppos)
+-{
+-	struct bflb_npu *npu = file->private_data;
+-	ssize_t ret;
+-
+-	ret = simple_write_to_buffer(npu->scratch, npu->scratch_size, ppos,
+-				     ubuf, len);
+-	bflb_npu_scratch_for_device(npu);
+-	return ret;
+-}
+-
+-static int bflb_npu_scratch_mmap(struct file *file, struct vm_area_struct *vma)
+-{
+-	struct bflb_npu *npu = file->private_data;
+-
+-	if (!npu->scratch)
+-		return -ENODEV;
+-	if (npu->scratch_cached)
+-		return dma_mmap_pages(npu->dev, vma, npu->scratch_size,
+-				      virt_to_page(npu->scratch));
+-	return dma_mmap_coherent(npu->dev, vma, npu->scratch, npu->scratch_dma,
+-				 npu->scratch_size);
+-}
+-
+-static const struct file_operations bflb_npu_scratch_fops = {
+-	.owner = THIS_MODULE,
+-	.open = simple_open,
+-	.read = bflb_npu_scratch_read,
+-	.write = bflb_npu_scratch_write,
+-	.mmap = bflb_npu_scratch_mmap,
+-	.llseek = default_llseek,
+-};
+-
+-static void bflb_npu_debugfs_init(struct bflb_npu *npu)
+-{
+-	struct dentry *d, *f;
+-
+-	d = debugfs_create_dir(dev_name(npu->dev), bflb_npu_debugfs_root);
+-	npu->debugfs = d;
+-
+-	debugfs_create_file("regs", 0400, d, npu, &bflb_npu_regs_fops);
+-	debugfs_create_file("status", 0400, d, npu, &bflb_npu_status_fops);
+-	debugfs_create_file("control", 0200, d, npu, &bflb_npu_control_fops);
+-	debugfs_create_file("poke", 0200, d, npu, &bflb_npu_poke_fops);
+-	/*
+-	 * The debugfs proxy fops have no mmap, so this file is created
+-	 * "unsafe": the directory is removed before the buffer is freed.
+-	 * A mapping kept past rmmod would still point at the freed pages;
+-	 * this is a bring-up interface for root only.
+-	 */
+-	f = debugfs_create_file_unsafe("scratch", 0600, d, npu,
+-				       &bflb_npu_scratch_fops);
+-	if (!IS_ERR(f))
+-		d_inode(f)->i_size = npu->scratch_size;
+-}
+-
+-static void bflb_npu_free_scratch(void *data)
+-{
+-	struct bflb_npu *npu = data;
+-
+-	dma_free_noncoherent(npu->dev, npu->scratch_size, npu->scratch,
+-			     npu->scratch_dma, DMA_BIDIRECTIONAL);
+-}
+-
+-static int bflb_npu_probe(struct platform_device *pdev)
+-{
+-	struct device *dev = &pdev->dev;
+-	struct bflb_npu *npu;
+-	u32 before, after, int_cfg, clk;
+-	int irq, ret;
+-
+-	npu = devm_kzalloc(dev, sizeof(*npu), GFP_KERNEL);
+-	if (!npu)
+-		return -ENOMEM;
+-	npu->dev = dev;
+-	spin_lock_init(&npu->lock);
+-	init_waitqueue_head(&npu->wq);
+-	platform_set_drvdata(pdev, npu);
+-
+-	npu->base = devm_platform_ioremap_resource(pdev, 0);
+-	if (IS_ERR(npu->base))
+-		return PTR_ERR(npu->base);
+-
+-	irq = platform_get_irq(pdev, 0);
+-	if (irq < 0)
+-		return irq;
+-
+-	npu->mm_glb = syscon_regmap_lookup_by_phandle(dev->of_node,
+-						      "bflb,mm-glb");
+-	if (IS_ERR(npu->mm_glb))
+-		return dev_err_probe(dev, PTR_ERR(npu->mm_glb),
+-				     "failed to get MM_GLB syscon\n");
+-
+-	/* The registers have 32-bit address fields. */
+-	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
+-	if (ret)
+-		return dev_err_probe(dev, ret, "no usable 32-bit DMA\n");
+-
+-	npu->scratch_size = (size_t)scratch_kb * SZ_1K;
+-	npu->scratch_cached = scratch_cached;
+-	if (npu->scratch_size && npu->scratch_cached) {
+-		npu->scratch = dma_alloc_noncoherent(dev, npu->scratch_size,
+-						     &npu->scratch_dma,
+-						     DMA_BIDIRECTIONAL,
+-						     GFP_KERNEL);
+-		if (!npu->scratch)
+-			return -ENOMEM;
+-		ret = devm_add_action_or_reset(dev, bflb_npu_free_scratch, npu);
+-		if (ret)
+-			return ret;
+-	} else if (npu->scratch_size) {
+-		npu->scratch = dmam_alloc_coherent(dev, npu->scratch_size,
+-						   &npu->scratch_dma,
+-						   GFP_KERNEL);
+-		if (!npu->scratch)
+-			return -ENOMEM;
+-	}
+-
+-	/*
+-	 * Only make sure the CNN clock divider is enabled; keep the clock
+-	 * source and divider the boot firmware chose. The register also holds
+-	 * the D0 CPU and bus dividers, so never write it as a whole.
+-	 */
+-	ret = regmap_set_bits(npu->mm_glb, MM_GLB_MM_CLK_CPU,
+-			      MM_GLB_CNN_CLK_DIV_EN);
+-	if (ret)
+-		return ret;
+-	ret = regmap_read(npu->mm_glb, MM_GLB_MM_CLK_CPU, &clk);
+-	if (ret)
+-		return ret;
+-
+-	before = readl(npu->base + BLAI_GENERAL_CFG);
+-	ret = bflb_npu_reset(npu);
+-	if (ret)
+-		return ret;
+-	after = readl(npu->base + BLAI_GENERAL_CFG);
+-	int_cfg = readl(npu->base + BLAI_INT_CFG);
+-
+-	/* Clear an interrupt left over from the boot firmware. */
+-	bflb_npu_command(npu, BLAI_INT_CLR);
+-
+-	ret = devm_request_irq(dev, irq, bflb_npu_irq, 0, dev_name(dev), npu);
+-	if (ret)
+-		return dev_err_probe(dev, ret, "failed to request IRQ\n");
+-
+-	dev_info(dev, "CNN clock sel %lu div %lu, GENERAL_CFG 0x%08x before reset, 0x%08x after (expected 0x%08x)\n",
+-		 FIELD_GET(MM_GLB_CNN_CLK_SEL, clk),
+-		 FIELD_GET(MM_GLB_CNN_CLK_DIV, clk), before, after,
+-		 BLAI_GENERAL_CFG_RESET);
+-	if ((after & ~(BLAI_AXI_W_IDLE | BLAI_AXI_R_IDLE)) !=
+-	    BLAI_GENERAL_CFG_RESET || int_cfg != BLAI_INT_CFG_RESET)
+-		dev_warn(dev, "unexpected reset state, INT_CFG 0x%08x\n",
+-			 int_cfg);
+-	if (!(after & BLAI_AXI_W_IDLE) || !(after & BLAI_AXI_R_IDLE))
+-		dev_warn(dev, "AXI master not idle after reset\n");
+-
+-	bflb_npu_debugfs_init(npu);
+-
+-	return 0;
+-}
+-
+-static void bflb_npu_remove(struct platform_device *pdev)
+-{
+-	struct bflb_npu *npu = platform_get_drvdata(pdev);
+-
+-	debugfs_remove_recursive(npu->debugfs);
+-	/* Stop any task before the scratch buffer is freed. */
+-	bflb_npu_command(npu, BLAI_STOP);
+-	bflb_npu_reset(npu);
+-}
+-
+-static const struct of_device_id bflb_npu_of_match[] = {
+-	{ .compatible = "bflb,bl808-npu" },
+-	{ }
+-};
+-MODULE_DEVICE_TABLE(of, bflb_npu_of_match);
+-
+-static struct platform_driver bflb_npu_driver = {
+-	.probe = bflb_npu_probe,
+-	.remove = bflb_npu_remove,
+-	.driver = {
+-		.name = "bflb-npu",
+-		.of_match_table = bflb_npu_of_match,
+-	},
+-};
+-
+-static int __init bflb_npu_init(void)
+-{
+-	int ret;
+-
+-	bflb_npu_debugfs_root = debugfs_create_dir("bflb-npu", NULL);
+-	ret = platform_driver_register(&bflb_npu_driver);
+-	if (ret)
+-		debugfs_remove_recursive(bflb_npu_debugfs_root);
+-	return ret;
+-}
+-module_init(bflb_npu_init);
+-
+-static void __exit bflb_npu_exit(void)
+-{
+-	platform_driver_unregister(&bflb_npu_driver);
+-	debugfs_remove_recursive(bflb_npu_debugfs_root);
+-}
+-module_exit(bflb_npu_exit);
+-
+-MODULE_DESCRIPTION("Bouffalo Lab BL808 BLAI-100 NPU bring-up driver");
+-MODULE_LICENSE("GPL");
+-- 
+2.43.0
+

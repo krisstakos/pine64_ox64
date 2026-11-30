@@ -1,0 +1,1297 @@
+From 88881bfcf93dfb4410cb56276853832e289b6325 Mon Sep 17 00:00:00 2001
+From: ox64-dev <ox64-dev@example.invalid>
+Date: Sun, 29 Nov 2026 22:06:05 +0000
+Subject: [PATCH 4/5] accel: Add Bouffalo Lab BL808 BLAI-100 NPU driver
+
+The BLAI-100 is the neural network co-processor of the Bouffalo Lab
+BL808 multimedia subsystem (Pine64 Ox64, Sipeed M1s). It runs an
+instruction stream from memory, reading weights and biases and reading
+and writing a feature map area through its own AXI master, and raises
+its interrupt at the next instruction that carries a halt flag. Layers
+the NPU cannot compute are left to the CPU between two halts, after
+which the NPU is resumed.
+
+Add a DRM accel driver for it, modelled on the Ethos-U driver:
+
+ - BOs are DMA GEM objects, allocated non-coherent (cached): uncached
+   CPU writes to large buffers hang the BL808. The driver writes the
+   CPU caches back before a job and invalidates the data BO after it.
+ - A job is one segment, from START (or RESUME) to the next halt. Jobs
+   go through a DRM scheduler with a credit limit of 1, with implicit
+   fences on the BOs; the data BO is written, the others are read.
+ - RESUME is only run when the previous job on the NPU came from the
+   same file, used the same buffers and ended at a halt with no reset
+   since; otherwise the job fails. A START job resets the NPU first:
+   after a halt the NPU ignores START until it is reset.
+ - A job that does not halt within 1 s is stopped and the NPU reset.
+
+The NPU has no IOMMU and the instruction stream holds addresses the
+driver cannot check yet, so a job can read and write any memory below
+4 GiB. Submitting therefore needs CAP_SYS_RAWIO.
+
+The NPU also needs its 128 KiB working SRAM, which the boot code may
+have handed to the D0 CPU as part of the RAM window at 0x3ef80000
+(MM_MISC VRAM_CTRL). The released blocks are stacked in that window,
+so taking one back moves the others: the driver only takes the SRAM
+back when no part of the window is System RAM or reserved memory (for
+example firmware such as OpenSBI), and returns it on remove.
+
+Tested on an Ox64: four convolution layers of the vendor's yoloface
+model give bit-exact results against a numpy model of the NPU
+arithmetic, 80 jobs in a row with no timeout, about 1 ms per job.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ MAINTAINERS                   |   8 +
+ drivers/accel/Kconfig         |   1 +
+ drivers/accel/Makefile        |   1 +
+ drivers/accel/blai/Kconfig    |  19 ++
+ drivers/accel/blai/Makefile   |   4 +
+ drivers/accel/blai/blai_drv.c | 395 +++++++++++++++++++++++++++++
+ drivers/accel/blai/blai_drv.h | 118 +++++++++
+ drivers/accel/blai/blai_job.c | 460 ++++++++++++++++++++++++++++++++++
+ include/uapi/drm/blai_accel.h | 158 ++++++++++++
+ 9 files changed, 1164 insertions(+)
+ create mode 100644 drivers/accel/blai/Kconfig
+ create mode 100644 drivers/accel/blai/Makefile
+ create mode 100644 drivers/accel/blai/blai_drv.c
+ create mode 100644 drivers/accel/blai/blai_drv.h
+ create mode 100644 drivers/accel/blai/blai_job.c
+ create mode 100644 include/uapi/drm/blai_accel.h
+
+diff --git a/MAINTAINERS b/MAINTAINERS
+index c72a281a8167..a7d2b7aa1f87 100644
+--- a/MAINTAINERS
++++ b/MAINTAINERS
+@@ -4967,6 +4967,14 @@ S:	Maintained
+ F:	Documentation/devicetree/bindings/iio/imu/bosch,bmi323.yaml
+ F:	drivers/iio/imu/bmi323/
+ 
++BOUFFALO LAB BL808 BLAI-100 NPU DRIVER
++M:	ox64-dev <ox64-dev@example.invalid>
++L:	dri-devel@lists.freedesktop.org
++S:	Maintained
++F:	Documentation/devicetree/bindings/npu/bflb,bl808-npu.yaml
++F:	drivers/accel/blai/
++F:	include/uapi/drm/blai_accel.h
++
+ BPF JIT for ARC
+ M:	Shahab Vahedi <list+bpf@vahedi.org>
+ L:	bpf@vger.kernel.org
+diff --git a/drivers/accel/Kconfig b/drivers/accel/Kconfig
+index bdf48ccafcf2..c3e886ea2224 100644
+--- a/drivers/accel/Kconfig
++++ b/drivers/accel/Kconfig
+@@ -25,6 +25,7 @@ menuconfig DRM_ACCEL
+ 	  and debugfs).
+ 
+ source "drivers/accel/amdxdna/Kconfig"
++source "drivers/accel/blai/Kconfig"
+ source "drivers/accel/ethosu/Kconfig"
+ source "drivers/accel/habanalabs/Kconfig"
+ source "drivers/accel/ivpu/Kconfig"
+diff --git a/drivers/accel/Makefile b/drivers/accel/Makefile
+index 1d3a7251b950..1aa013acbd51 100644
+--- a/drivers/accel/Makefile
++++ b/drivers/accel/Makefile
+@@ -1,6 +1,7 @@
+ # SPDX-License-Identifier: GPL-2.0-only
+ 
+ obj-$(CONFIG_DRM_ACCEL_AMDXDNA)		+= amdxdna/
++obj-$(CONFIG_DRM_ACCEL_BFLB_BLAI)	+= blai/
+ obj-$(CONFIG_DRM_ACCEL_ARM_ETHOSU)	+= ethosu/
+ obj-$(CONFIG_DRM_ACCEL_HABANALABS)	+= habanalabs/
+ obj-$(CONFIG_DRM_ACCEL_IVPU)		+= ivpu/
+diff --git a/drivers/accel/blai/Kconfig b/drivers/accel/blai/Kconfig
+new file mode 100644
+index 000000000000..af9f462e85b0
+--- /dev/null
++++ b/drivers/accel/blai/Kconfig
+@@ -0,0 +1,19 @@
++# SPDX-License-Identifier: GPL-2.0-only
++
++config DRM_ACCEL_BFLB_BLAI
++	tristate "Bouffalo Lab BL808 BLAI-100 NPU"
++	depends on DRM_ACCEL
++	depends on ARCH_BOUFFALOLAB || COMPILE_TEST
++	depends on MFD_SYSCON
++	depends on OF
++	select DRM_GEM_DMA_HELPER
++	select DRM_SCHED
++	help
++	  Driver for the BLAI-100 neural network accelerator in the
++	  multimedia subsystem of the Bouffalo Lab BL808 SoC (Pine64 Ox64,
++	  Sipeed M1s).
++
++	  The NPU can read and write all memory below 4 GiB, so only users
++	  with CAP_SYS_RAWIO may submit jobs.
++
++	  If built as a module, it will be called blai.
+diff --git a/drivers/accel/blai/Makefile b/drivers/accel/blai/Makefile
+new file mode 100644
+index 000000000000..ef844f371dbf
+--- /dev/null
++++ b/drivers/accel/blai/Makefile
+@@ -0,0 +1,4 @@
++# SPDX-License-Identifier: GPL-2.0-only
++
++obj-$(CONFIG_DRM_ACCEL_BFLB_BLAI) := blai.o
++blai-y := blai_drv.o blai_job.o
+diff --git a/drivers/accel/blai/blai_drv.c b/drivers/accel/blai/blai_drv.c
+new file mode 100644
+index 000000000000..dcdf3f5c4fe8
+--- /dev/null
++++ b/drivers/accel/blai/blai_drv.c
+@@ -0,0 +1,395 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Bouffalo Lab BL808 BLAI-100 NPU driver
++ *
++ * The BLAI-100 is the neural network co-processor of the BL808 multimedia
++ * subsystem. It runs an instruction stream from memory with weights,
++ * biases and a feature map area, all addressed through its own AXI master,
++ * and raises its interrupt at instructions with a halt flag. The vendor
++ * SDK (Sipeed M1s_BL808_SDK: npu_reg.h, bl_npu.c and the blai_nn runtime)
++ * documents the registers; the instruction format is produced by the
++ * vendor's model converter.
++ *
++ * Besides its registers the NPU needs its own 128 KiB working SRAM. The
++ * M0 boot code may have released that SRAM to the D0 CPU as part of the
++ * RAM window at 0x3ef80000; the driver takes it back at probe, which is
++ * only safe when nothing lives in that window.
++ */
++
++#include <linux/bitfield.h>
++#include <linux/delay.h>
++#include <linux/dma-mapping.h>
++#include <linux/io.h>
++#include <linux/ioport.h>
++#include <linux/mfd/syscon.h>
++#include <linux/mod_devicetable.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/of_address.h>
++#include <linux/platform_device.h>
++#include <linux/regmap.h>
++#include <linux/sizes.h>
++
++#include <drm/drm_accel.h>
++#include <drm/drm_drv.h>
++#include <drm/drm_file.h>
++#include <drm/drm_gem.h>
++#include <drm/drm_gem_dma_helper.h>
++#include <drm/drm_ioctl.h>
++#include <drm/drm_print.h>
++#include <drm/drm_timeout.h>
++
++#include "blai_drv.h"
++
++/* MM_GLB (vendor SDK mm_glb_reg.h) */
++#define MM_GLB_MM_CLK_CPU		0x04
++#define  MM_GLB_CNN_CLK_DIV_EN		BIT(8)
++#define  MM_GLB_CNN_CLK_SEL		GENMASK(10, 9)
++#define  MM_GLB_CNN_CLK_DIV		GENMASK(14, 12)
++#define MM_GLB_SW_RESET_CODEC_SUB	0x4c
++#define  MM_GLB_SWRST_CNN		BIT(4)
++
++/* MM_MISC (vendor SDK mm_misc_reg.h) */
++#define MM_MISC_VRAM_CTRL		0x50
++#define  MM_MISC_SYSRAM_SET		BIT(0)	/* write 1: apply the *_REL bits */
++#define  MM_MISC_BLAI_SRAM_REL		BIT(7)	/* 1: SRAM given to the CPU */
++#define  MM_MISC_BLAI_SRAM_SEL		BIT(15)	/* read only, current state */
++
++/*
++ * The D0 RAM window (vendor SDK BL808_DRAM_BASE) the released multimedia
++ * SRAM blocks are stacked into. Changing what is released moves the
++ * blocks, so nothing anywhere in the window may be in use.
++ */
++#define BL808_MM_RAM_WINDOW_BASE	0x3ef80000
++#define BL808_MM_RAM_WINDOW_SIZE	SZ_512K
++
++/* GENERAL_CFG and INT_CFG after a CNN reset (read on an Ox64) */
++#define BLAI_GENERAL_CFG_RESET		0x07050001
++#define BLAI_INT_CFG_RESET		0x00060000
++
++static atomic64_t blai_file_ids = ATOMIC64_INIT(0);
++
++void blai_hw_reset(struct blai_device *bdev)
++{
++	u32 relu;
++
++	writel(BLAI_STOP, bdev->regs + BLAI_INT_CFG);
++	/* The vendor SDK pulses the bit 0 -> 1 -> 0; 1 holds the reset. */
++	regmap_clear_bits(bdev->mm_glb, MM_GLB_SW_RESET_CODEC_SUB,
++			  MM_GLB_SWRST_CNN);
++	regmap_set_bits(bdev->mm_glb, MM_GLB_SW_RESET_CODEC_SUB,
++			MM_GLB_SWRST_CNN);
++	udelay(1);
++	regmap_clear_bits(bdev->mm_glb, MM_GLB_SW_RESET_CODEC_SUB,
++			  MM_GLB_SWRST_CNN);
++
++	relu = readl(bdev->regs + BLAI_INT_CFG) & BLAI_RELU_N;
++	writel(relu | BLAI_INT_CLR, bdev->regs + BLAI_INT_CFG);
++}
++
++static bool blai_ram_window_in_use(struct blai_device *bdev)
++{
++	struct resource win = DEFINE_RES_MEM(BL808_MM_RAM_WINDOW_BASE,
++					     BL808_MM_RAM_WINDOW_SIZE);
++	struct device *dev = bdev->base.dev;
++	struct device_node *rmem;
++	struct resource res;
++	bool used = false;
++
++	if (region_intersects(win.start, resource_size(&win),
++			      IORESOURCE_SYSTEM_RAM, IORES_DESC_NONE) !=
++	    REGION_DISJOINT) {
++		dev_err(dev, "%pR is System RAM\n", &win);
++		return true;
++	}
++
++	/* Firmware, e.g. OpenSBI's mmode_resv nodes, lives here. */
++	rmem = of_find_node_by_path("/reserved-memory");
++	if (!rmem)
++		return false;
++	for_each_available_child_of_node_scoped(rmem, np) {
++		if (of_address_to_resource(np, 0, &res))
++			continue;
++		if (resource_overlaps(&win, &res)) {
++			dev_err(dev, "%pR overlaps reserved memory %pOFn %pR\n",
++				&win, np, &res);
++			used = true;
++		}
++	}
++	of_node_put(rmem);
++
++	return used;
++}
++
++static int blai_claim_sram(struct blai_device *bdev)
++{
++	struct device *dev = bdev->base.dev;
++	u32 val;
++	int ret;
++
++	ret = regmap_read(bdev->mm_misc, MM_MISC_VRAM_CTRL, &val);
++	if (ret)
++		return ret;
++	if (!(val & MM_MISC_BLAI_SRAM_REL))
++		return 0;
++
++	if (blai_ram_window_in_use(bdev))
++		return dev_err_probe(dev, -EBUSY,
++				     "the NPU SRAM is released to the CPU and the RAM window is in use; move the firmware out of it\n");
++
++	ret = regmap_update_bits(bdev->mm_misc, MM_MISC_VRAM_CTRL,
++				 MM_MISC_BLAI_SRAM_REL | MM_MISC_SYSRAM_SET, 0);
++	if (!ret)
++		ret = regmap_set_bits(bdev->mm_misc, MM_MISC_VRAM_CTRL,
++				      MM_MISC_SYSRAM_SET);
++	if (!ret)
++		ret = regmap_read(bdev->mm_misc, MM_MISC_VRAM_CTRL, &val);
++	if (ret)
++		return ret;
++	if (val & MM_MISC_BLAI_SRAM_SEL)
++		return dev_err_probe(dev, -EIO,
++				     "the NPU SRAM did not come back (VRAM_CTRL 0x%08x)\n",
++				     val);
++
++	bdev->sram_claimed = true;
++	dev_info(dev, "took the NPU SRAM back from the CPU (VRAM_CTRL 0x%08x)\n",
++		 val);
++	return 0;
++}
++
++static void blai_release_sram(struct blai_device *bdev)
++{
++	if (!bdev->sram_claimed)
++		return;
++	regmap_update_bits(bdev->mm_misc, MM_MISC_VRAM_CTRL,
++			   MM_MISC_BLAI_SRAM_REL | MM_MISC_SYSRAM_SET,
++			   MM_MISC_BLAI_SRAM_REL);
++	regmap_set_bits(bdev->mm_misc, MM_MISC_VRAM_CTRL, MM_MISC_SYSRAM_SET);
++	bdev->sram_claimed = false;
++}
++
++/*
++ * Buffer objects. Uncached CPU writes to large buffers hang the BL808, so
++ * BOs are allocated non-coherent (cached) and the job code does the cache
++ * maintenance.
++ */
++static struct drm_gem_object *blai_gem_create_object(struct drm_device *ddev,
++						     size_t size)
++{
++	struct drm_gem_dma_object *obj;
++
++	obj = kzalloc_obj(*obj);
++	if (!obj)
++		return ERR_PTR(-ENOMEM);
++	obj->map_noncoherent = true;
++	return &obj->base;
++}
++
++static int blai_ioctl_bo_create(struct drm_device *ddev, void *data,
++				struct drm_file *file)
++{
++	struct drm_blai_bo_create *args = data;
++	struct drm_gem_dma_object *obj;
++	int ret;
++
++	if (!args->size || args->flags)
++		return -EINVAL;
++
++	obj = drm_gem_dma_create(ddev, args->size);
++	if (IS_ERR(obj))
++		return PTR_ERR(obj);
++
++	ret = drm_gem_handle_create(file, &obj->base, &args->handle);
++	if (!ret)
++		args->size = obj->base.size;
++	drm_gem_object_put(&obj->base);
++	return ret;
++}
++
++static int blai_ioctl_bo_mmap_offset(struct drm_device *ddev, void *data,
++				     struct drm_file *file)
++{
++	struct drm_blai_bo_mmap_offset *args = data;
++	struct drm_gem_object *obj;
++
++	if (args->pad)
++		return -EINVAL;
++	obj = drm_gem_object_lookup(file, args->handle);
++	if (!obj)
++		return -ENOENT;
++	args->offset = drm_vma_node_offset_addr(&obj->vma_node);
++	drm_gem_object_put(obj);
++	return 0;
++}
++
++static int blai_ioctl_bo_wait(struct drm_device *ddev, void *data,
++			      struct drm_file *file)
++{
++	struct drm_blai_bo_wait *args = data;
++	long ret;
++
++	if (args->pad)
++		return -EINVAL;
++	ret = drm_gem_dma_resv_wait(file, args->handle, true,
++				    drm_timeout_abs_to_jiffies(args->timeout_ns));
++	return ret;
++}
++
++static int blai_open(struct drm_device *ddev, struct drm_file *file)
++{
++	struct blai_file_priv *priv;
++	int ret;
++
++	priv = kzalloc_obj(*priv);
++	if (!priv)
++		return -ENOMEM;
++	priv->bdev = to_blai_device(ddev);
++	priv->id = atomic64_inc_return(&blai_file_ids);
++
++	ret = blai_job_open(priv);
++	if (ret) {
++		kfree(priv);
++		return ret;
++	}
++	file->driver_priv = priv;
++	return 0;
++}
++
++static void blai_postclose(struct drm_device *ddev, struct drm_file *file)
++{
++	struct blai_file_priv *priv = file->driver_priv;
++
++	blai_job_close(priv);
++	kfree(priv);
++}
++
++static const struct drm_ioctl_desc blai_ioctls[] = {
++	DRM_IOCTL_DEF_DRV(BLAI_BO_CREATE, blai_ioctl_bo_create, 0),
++	DRM_IOCTL_DEF_DRV(BLAI_BO_MMAP_OFFSET, blai_ioctl_bo_mmap_offset, 0),
++	DRM_IOCTL_DEF_DRV(BLAI_BO_WAIT, blai_ioctl_bo_wait, 0),
++	DRM_IOCTL_DEF_DRV(BLAI_SUBMIT, blai_ioctl_submit, 0),
++};
++
++DEFINE_DRM_ACCEL_FOPS(blai_fops);
++
++static const struct drm_driver blai_drm_driver = {
++	.driver_features = DRIVER_COMPUTE_ACCEL | DRIVER_GEM,
++	.open = blai_open,
++	.postclose = blai_postclose,
++	.ioctls = blai_ioctls,
++	.num_ioctls = ARRAY_SIZE(blai_ioctls),
++	.fops = &blai_fops,
++	.gem_create_object = blai_gem_create_object,
++	.name = "blai",
++	.desc = "Bouffalo Lab BL808 BLAI-100 NPU",
++	.major = 0,
++	.minor = 1,
++};
++
++static int blai_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct blai_device *bdev;
++	u32 cfg, int_cfg, clk;
++	int ret;
++
++	bdev = devm_drm_dev_alloc(dev, &blai_drm_driver, struct blai_device,
++				  base);
++	if (IS_ERR(bdev))
++		return PTR_ERR(bdev);
++	platform_set_drvdata(pdev, bdev);
++
++	bdev->regs = devm_platform_ioremap_resource(pdev, 0);
++	if (IS_ERR(bdev->regs))
++		return PTR_ERR(bdev->regs);
++
++	bdev->mm_glb = syscon_regmap_lookup_by_phandle(dev->of_node,
++						       "bflb,mm-glb");
++	if (IS_ERR(bdev->mm_glb))
++		return dev_err_probe(dev, PTR_ERR(bdev->mm_glb),
++				     "failed to get the MM_GLB syscon\n");
++	bdev->mm_misc = syscon_regmap_lookup_by_phandle(dev->of_node,
++							"bflb,mm-misc");
++	if (IS_ERR(bdev->mm_misc))
++		return dev_err_probe(dev, PTR_ERR(bdev->mm_misc),
++				     "failed to get the MM_MISC syscon\n");
++
++	/* The address registers are 32 bits wide; there is no IOMMU. */
++	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
++	if (ret)
++		return dev_err_probe(dev, ret, "no usable 32-bit DMA\n");
++
++	/*
++	 * Only make sure the CNN clock divider is enabled and keep the source
++	 * and divider the boot firmware chose. The register also holds the
++	 * D0 CPU and bus dividers, so never write it as a whole.
++	 */
++	ret = regmap_set_bits(bdev->mm_glb, MM_GLB_MM_CLK_CPU,
++			      MM_GLB_CNN_CLK_DIV_EN);
++	if (!ret)
++		ret = regmap_read(bdev->mm_glb, MM_GLB_MM_CLK_CPU, &clk);
++	if (ret)
++		return ret;
++
++	blai_hw_reset(bdev);
++	cfg = readl(bdev->regs + BLAI_GENERAL_CFG);
++	int_cfg = readl(bdev->regs + BLAI_INT_CFG);
++	if ((cfg & ~(BLAI_AXI_W_IDLE | BLAI_AXI_R_IDLE)) !=
++	    BLAI_GENERAL_CFG_RESET ||
++	    (int_cfg & ~BLAI_INT_STS) != BLAI_INT_CFG_RESET)
++		return dev_err_probe(dev, -ENODEV,
++				     "unexpected reset state: GENERAL_CFG 0x%08x INT_CFG 0x%08x\n",
++				     cfg, int_cfg);
++
++	ret = blai_claim_sram(bdev);
++	if (ret)
++		return ret;
++
++	ret = blai_job_init(bdev);
++	if (ret)
++		goto err_release_sram;
++
++	ret = drm_dev_register(&bdev->base, 0);
++	if (ret)
++		goto err_job_fini;
++
++	dev_info(dev, "BLAI-100 NPU, CNN clock sel %lu div %lu\n",
++		 FIELD_GET(MM_GLB_CNN_CLK_SEL, clk),
++		 FIELD_GET(MM_GLB_CNN_CLK_DIV, clk));
++	return 0;
++
++err_job_fini:
++	blai_job_fini(bdev);
++err_release_sram:
++	blai_release_sram(bdev);
++	return ret;
++}
++
++static void blai_remove(struct platform_device *pdev)
++{
++	struct blai_device *bdev = platform_get_drvdata(pdev);
++
++	drm_dev_unregister(&bdev->base);
++	blai_job_fini(bdev);
++	blai_hw_reset(bdev);
++	blai_release_sram(bdev);
++}
++
++static const struct of_device_id blai_of_match[] = {
++	{ .compatible = "bflb,bl808-npu" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, blai_of_match);
++
++static struct platform_driver blai_driver = {
++	.probe = blai_probe,
++	.remove = blai_remove,
++	.driver = {
++		.name = "blai",
++		.of_match_table = blai_of_match,
++	},
++};
++module_platform_driver(blai_driver);
++
++MODULE_DESCRIPTION("Bouffalo Lab BL808 BLAI-100 NPU driver");
++MODULE_LICENSE("GPL");
+diff --git a/drivers/accel/blai/blai_drv.h b/drivers/accel/blai/blai_drv.h
+new file mode 100644
+index 000000000000..9e523dc980f8
+--- /dev/null
++++ b/drivers/accel/blai/blai_drv.h
+@@ -0,0 +1,118 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * Bouffalo Lab BL808 BLAI-100 NPU driver
++ */
++#ifndef __BLAI_DRV_H__
++#define __BLAI_DRV_H__
++
++#include <linux/bits.h>
++#include <linux/kref.h>
++#include <linux/mutex.h>
++#include <linux/spinlock.h>
++#include <linux/types.h>
++
++#include <drm/drm_device.h>
++#include <drm/gpu_scheduler.h>
++#include <drm/blai_accel.h>
++
++/* NPU registers (vendor SDK npu_reg.h) */
++#define BLAI_GENERAL_CFG	0x00
++#define  BLAI_IMGI_UNSGN	BIT(0)
++#define  BLAI_IMG_IN_MODE	GENMASK(9, 8)
++#define  BLAI_AXI_W_IDLE	BIT(30)
++#define  BLAI_AXI_R_IDLE	BIT(31)
++#define BLAI_INT_CFG		0x04
++#define  BLAI_START		BIT(0)
++#define  BLAI_STOP		BIT(1)
++#define  BLAI_RESUME		BIT(2)
++#define  BLAI_INT_CLR		BIT(8)
++#define  BLAI_INT_STS		BIT(9)
++#define  BLAI_RELU_N		GENMASK(20, 16)
++#define BLAI_WEIGHT_ADDR	0x10
++#define BLAI_BIAS_ADDR		0x14
++#define BLAI_INST_ADDR		0x18
++#define BLAI_DM0_ADDR		0x1c
++#define BLAI_DM1_ADDR		0x20
++#define BLAI_TF_CFG0		0x24
++#define  BLAI_TFLITE_EN		BIT(31)
++#define BLAI_ACT_TABLE		0x100
++
++/* Buffers a job points the NPU at, in register order of blai_job_hw_submit */
++enum blai_buf {
++	BLAI_BUF_INST,
++	BLAI_BUF_WEIGHT,
++	BLAI_BUF_BIAS,
++	BLAI_BUF_DATA,
++	BLAI_BUF_COUNT,
++};
++
++struct blai_job;
++
++struct blai_device {
++	struct drm_device base;
++	void __iomem *regs;
++	struct regmap *mm_glb;
++	struct regmap *mm_misc;
++	bool sram_claimed;
++
++	struct drm_gpu_scheduler sched;
++	struct mutex sched_lock;	/* serialises job arm + push */
++	u64 fence_context;
++	u64 emit_seqno;
++
++	/*
++	 * Protects the fence seqno, the job on the hardware and the halt
++	 * state below.
++	 */
++	spinlock_t lock;
++	struct blai_job *in_flight;
++	/*
++	 * The NPU stopped at a halt and can be resumed by the file with id
++	 * halted_owner, with the same buffer addresses. 0: not resumable.
++	 */
++	u64 halted_owner;
++	u32 halted_addr[BLAI_BUF_COUNT];
++};
++
++#define to_blai_device(d) container_of(d, struct blai_device, base)
++
++struct blai_file_priv {
++	struct blai_device *bdev;
++	struct drm_sched_entity entity;
++	u64 id;
++};
++
++struct blai_job {
++	struct drm_sched_job base;
++	struct blai_device *bdev;
++	u64 owner;
++
++	/* Unique BOs of the job; data_bo is one of them. */
++	struct drm_gem_object *bos[BLAI_BUF_COUNT];
++	unsigned int bo_count;
++	struct drm_gem_object *data_bo;
++
++	u32 flags;
++	u32 addr[BLAI_BUF_COUNT];
++	u32 patch_size;
++	u32 general_cfg;
++	u32 relu_n;
++	u32 tf_cfg0;
++	u32 act_table[DRM_BLAI_ACT_TABLE_WORDS];
++
++	/* Signalled by the IRQ handler when the NPU halts. */
++	struct dma_fence *done_fence;
++	/* The scheduler's finished fence, attached to the BOs. */
++	struct dma_fence *finished_fence;
++	struct kref refcount;
++};
++
++int blai_job_init(struct blai_device *bdev);
++void blai_job_fini(struct blai_device *bdev);
++int blai_job_open(struct blai_file_priv *priv);
++void blai_job_close(struct blai_file_priv *priv);
++int blai_ioctl_submit(struct drm_device *ddev, void *data,
++		      struct drm_file *file);
++void blai_hw_reset(struct blai_device *bdev);
++
++#endif /* __BLAI_DRV_H__ */
+diff --git a/drivers/accel/blai/blai_job.c b/drivers/accel/blai/blai_job.c
+new file mode 100644
+index 000000000000..e16f5150cf8b
+--- /dev/null
++++ b/drivers/accel/blai/blai_job.c
+@@ -0,0 +1,460 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Bouffalo Lab BL808 BLAI-100 NPU driver: jobs
++ *
++ * One job runs the NPU from START (or RESUME) to the next halt, which
++ * raises the interrupt. The NPU has a single context, so a RESUME is only
++ * run when the previous job on the hardware came from the same file, used
++ * the same buffers and ended at a halt with no reset since.
++ */
++
++#include <linux/bitfield.h>
++#include <linux/capability.h>
++#include <linux/dma-mapping.h>
++#include <linux/interrupt.h>
++#include <linux/io.h>
++#include <linux/platform_device.h>
++#include <linux/slab.h>
++#include <linux/uaccess.h>
++
++#include <drm/drm_file.h>
++#include <drm/drm_gem.h>
++#include <drm/drm_gem_dma_helper.h>
++#include <drm/drm_managed.h>
++#include <drm/drm_print.h>
++
++#include "blai_drv.h"
++
++/* A segment takes about a millisecond; allow for big layers. */
++#define BLAI_JOB_TIMEOUT_MS	1000
++
++static struct blai_job *to_blai_job(struct drm_sched_job *sched_job)
++{
++	return container_of(sched_job, struct blai_job, base);
++}
++
++static const char *blai_fence_get_driver_name(struct dma_fence *fence)
++{
++	return "blai";
++}
++
++static const char *blai_fence_get_timeline_name(struct dma_fence *fence)
++{
++	return "blai-npu";
++}
++
++static const struct dma_fence_ops blai_fence_ops = {
++	.get_driver_name = blai_fence_get_driver_name,
++	.get_timeline_name = blai_fence_get_timeline_name,
++};
++
++static void blai_job_sync_for_device(struct blai_job *job)
++{
++	struct device *dev = job->bdev->base.dev;
++	unsigned int i;
++
++	/* Write back what the CPU wrote into any of the job's BOs. */
++	for (i = 0; i < job->bo_count; i++) {
++		struct drm_gem_dma_object *obj = to_drm_gem_dma_obj(job->bos[i]);
++
++		dma_sync_single_for_device(dev, obj->dma_addr, obj->base.size,
++					   DMA_BIDIRECTIONAL);
++	}
++}
++
++static void blai_job_sync_for_cpu(struct blai_job *job)
++{
++	struct drm_gem_dma_object *obj = to_drm_gem_dma_obj(job->data_bo);
++
++	/* The NPU only writes the feature map area. */
++	dma_sync_single_for_cpu(job->bdev->base.dev, obj->dma_addr,
++				obj->base.size, DMA_FROM_DEVICE);
++}
++
++static void blai_job_hw_submit(struct blai_device *bdev, struct blai_job *job)
++{
++	void __iomem *regs = bdev->regs;
++	u32 val, relu;
++	unsigned int i;
++
++	if (!(job->flags & DRM_BLAI_SUBMIT_RESUME)) {
++		/*
++		 * After a halt the NPU waits for RESUME and ignores START (no
++		 * interrupt follows) until it is reset.
++		 */
++		blai_hw_reset(bdev);
++		writel(job->addr[BLAI_BUF_WEIGHT], regs + BLAI_WEIGHT_ADDR);
++		writel(job->addr[BLAI_BUF_BIAS], regs + BLAI_BIAS_ADDR);
++		writel(job->addr[BLAI_BUF_INST], regs + BLAI_INST_ADDR);
++		writel(job->addr[BLAI_BUF_DATA], regs + BLAI_DM0_ADDR);
++		writel(job->patch_size, regs + BLAI_DM1_ADDR);
++	}
++
++	val = readl(regs + BLAI_GENERAL_CFG);
++	val &= ~(BLAI_IMGI_UNSGN | BLAI_IMG_IN_MODE);
++	writel(val | job->general_cfg, regs + BLAI_GENERAL_CFG);
++
++	val = readl(regs + BLAI_TF_CFG0) & ~BLAI_TFLITE_EN;
++	writel(val | job->tf_cfg0, regs + BLAI_TF_CFG0);
++
++	if (job->flags & DRM_BLAI_SUBMIT_ACT_TABLE)
++		for (i = 0; i < DRM_BLAI_ACT_TABLE_WORDS; i++)
++			writel(job->act_table[i], regs + BLAI_ACT_TABLE + 4 * i);
++
++	relu = FIELD_PREP(BLAI_RELU_N, job->relu_n);
++	writel(relu, regs + BLAI_INT_CFG);
++	writel(relu | ((job->flags & DRM_BLAI_SUBMIT_RESUME) ? BLAI_RESUME :
++							       BLAI_START),
++	       regs + BLAI_INT_CFG);
++}
++
++static struct dma_fence *blai_job_run(struct drm_sched_job *sched_job)
++{
++	struct blai_job *job = to_blai_job(sched_job);
++	struct blai_device *bdev = job->bdev;
++	struct dma_fence *fence = job->done_fence;
++
++	if (unlikely(job->base.s_fence->finished.error))
++		return NULL;
++
++	spin_lock(&bdev->lock);
++	if (job->flags & DRM_BLAI_SUBMIT_RESUME) {
++		if (bdev->halted_owner != job->owner ||
++		    memcmp(bdev->halted_addr, job->addr, sizeof(job->addr))) {
++			spin_unlock(&bdev->lock);
++			drm_dbg(&bdev->base, "resume without a matching halt\n");
++			return ERR_PTR(-EINVAL);
++		}
++	}
++	bdev->halted_owner = 0;
++	dma_fence_init(fence, &blai_fence_ops, &bdev->lock,
++		       bdev->fence_context, ++bdev->emit_seqno);
++	dma_fence_get(fence);
++	bdev->in_flight = job;
++	spin_unlock(&bdev->lock);
++
++	blai_job_sync_for_device(job);
++	blai_job_hw_submit(bdev, job);
++
++	return fence;
++}
++
++static irqreturn_t blai_irq_thread(int irq, void *data)
++{
++	struct blai_device *bdev = data;
++	struct blai_job *job;
++
++	spin_lock(&bdev->lock);
++	job = bdev->in_flight;
++	bdev->in_flight = NULL;
++	if (job) {
++		bdev->halted_owner = job->owner;
++		memcpy(bdev->halted_addr, job->addr, sizeof(job->addr));
++	}
++	spin_unlock(&bdev->lock);
++
++	if (job) {
++		blai_job_sync_for_cpu(job);
++		dma_fence_signal(job->done_fence);
++	}
++	return IRQ_HANDLED;
++}
++
++static irqreturn_t blai_irq(int irq, void *data)
++{
++	struct blai_device *bdev = data;
++	u32 val = readl(bdev->regs + BLAI_INT_CFG);
++
++	if (!(val & BLAI_INT_STS))
++		return IRQ_NONE;
++	/* INT_CFG mixes command bits with RELU_N; keep RELU_N. */
++	writel((val & BLAI_RELU_N) | BLAI_INT_CLR, bdev->regs + BLAI_INT_CFG);
++	return IRQ_WAKE_THREAD;
++}
++
++static enum drm_gpu_sched_stat blai_job_timedout(struct drm_sched_job *bad)
++{
++	struct blai_job *job = to_blai_job(bad);
++	struct blai_device *bdev = job->bdev;
++	struct blai_job *running;
++
++	dev_err(bdev->base.dev, "job timed out, INT_CFG 0x%08x GENERAL_CFG 0x%08x\n",
++		readl(bdev->regs + BLAI_INT_CFG),
++		readl(bdev->regs + BLAI_GENERAL_CFG));
++
++	drm_sched_stop(&bdev->sched, bad);
++
++	spin_lock(&bdev->lock);
++	running = bdev->in_flight;
++	bdev->in_flight = NULL;
++	bdev->halted_owner = 0;
++	spin_unlock(&bdev->lock);
++
++	blai_hw_reset(bdev);
++
++	/*
++	 * Unless the interrupt thread got to it first, the job's hardware
++	 * fence will never signal now: end it with an error so that
++	 * drm_sched_start() completes it.
++	 */
++	if (running) {
++		dma_fence_set_error(running->done_fence, -ETIMEDOUT);
++		dma_fence_signal(running->done_fence);
++	}
++
++	drm_sched_start(&bdev->sched, 0);
++	return DRM_GPU_SCHED_STAT_RESET;
++}
++
++static void blai_job_err_cleanup(struct blai_job *job)
++{
++	unsigned int i;
++
++	for (i = 0; i < job->bo_count; i++)
++		drm_gem_object_put(job->bos[i]);
++	if (job->done_fence) {
++		if (dma_fence_was_initialized(job->done_fence))
++			dma_fence_put(job->done_fence);
++		else
++			dma_fence_free(job->done_fence);
++	}
++	kfree(job);
++}
++
++static void blai_job_release(struct kref *ref)
++{
++	struct blai_job *job = container_of(ref, struct blai_job, refcount);
++
++	dma_fence_put(job->finished_fence);
++	blai_job_err_cleanup(job);
++}
++
++static void blai_job_put(struct blai_job *job)
++{
++	kref_put(&job->refcount, blai_job_release);
++}
++
++static void blai_job_free(struct drm_sched_job *sched_job)
++{
++	struct blai_job *job = to_blai_job(sched_job);
++
++	drm_sched_job_cleanup(sched_job);
++	blai_job_put(job);
++}
++
++static const struct drm_sched_backend_ops blai_sched_ops = {
++	.run_job = blai_job_run,
++	.timedout_job = blai_job_timedout,
++	.free_job = blai_job_free,
++};
++
++int blai_job_init(struct blai_device *bdev)
++{
++	struct device *dev = bdev->base.dev;
++	struct drm_sched_init_args args = {
++		.ops = &blai_sched_ops,
++		.num_rqs = DRM_SCHED_PRIORITY_COUNT,
++		.credit_limit = 1,
++		.timeout = msecs_to_jiffies(BLAI_JOB_TIMEOUT_MS),
++		.name = dev_name(dev),
++		.dev = dev,
++	};
++	int irq, ret;
++
++	spin_lock_init(&bdev->lock);
++	ret = drmm_mutex_init(&bdev->base, &bdev->sched_lock);
++	if (ret)
++		return ret;
++
++	irq = platform_get_irq(to_platform_device(dev), 0);
++	if (irq < 0)
++		return irq;
++	ret = devm_request_threaded_irq(dev, irq, blai_irq, blai_irq_thread,
++					0, dev_name(dev), bdev);
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to request the IRQ\n");
++
++	bdev->fence_context = dma_fence_context_alloc(1);
++	ret = drm_sched_init(&bdev->sched, &args);
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to create the scheduler\n");
++	return 0;
++}
++
++void blai_job_fini(struct blai_device *bdev)
++{
++	drm_sched_fini(&bdev->sched);
++}
++
++int blai_job_open(struct blai_file_priv *priv)
++{
++	struct drm_gpu_scheduler *sched = &priv->bdev->sched;
++
++	return drm_sched_entity_init(&priv->entity, DRM_SCHED_PRIORITY_NORMAL,
++				     &sched, 1, NULL);
++}
++
++void blai_job_close(struct blai_file_priv *priv)
++{
++	drm_sched_entity_destroy(&priv->entity);
++}
++
++static int blai_job_push(struct blai_job *job)
++{
++	struct blai_device *bdev = job->bdev;
++	struct ww_acquire_ctx ctx;
++	unsigned int i;
++	int ret;
++
++	ret = drm_gem_lock_reservations(job->bos, job->bo_count, &ctx);
++	if (ret)
++		return ret;
++
++	for (i = 0; i < job->bo_count; i++) {
++		bool write = job->bos[i] == job->data_bo;
++
++		ret = dma_resv_reserve_fences(job->bos[i]->resv, 1);
++		if (ret)
++			goto out_unlock;
++		ret = drm_sched_job_add_implicit_dependencies(&job->base,
++							      job->bos[i], write);
++		if (ret)
++			goto out_unlock;
++	}
++
++	mutex_lock(&bdev->sched_lock);
++	drm_sched_job_arm(&job->base);
++	job->finished_fence = dma_fence_get(&job->base.s_fence->finished);
++	kref_get(&job->refcount);	/* put by blai_job_free() */
++	drm_sched_entity_push_job(&job->base);
++	mutex_unlock(&bdev->sched_lock);
++
++	/*
++	 * The NPU writes the data BO and reads the others; a later writer of
++	 * an input BO must still wait for this job.
++	 */
++	for (i = 0; i < job->bo_count; i++)
++		dma_resv_add_fence(job->bos[i]->resv, job->finished_fence,
++				   job->bos[i] == job->data_bo ?
++				   DMA_RESV_USAGE_WRITE : DMA_RESV_USAGE_READ);
++
++out_unlock:
++	drm_gem_unlock_reservations(job->bos, job->bo_count, &ctx);
++	return ret;
++}
++
++/* Look up @handle, check @offset and return the BO's bus address + offset. */
++static int blai_job_add_bo(struct blai_job *job, struct drm_file *file,
++			   u32 handle, u32 offset, u32 min_size,
++			   enum blai_buf buf, struct drm_gem_object **objp)
++{
++	struct drm_gem_dma_object *dma;
++	struct drm_gem_object *obj;
++	unsigned int i;
++
++	obj = drm_gem_object_lookup(file, handle);
++	if (!obj)
++		return -ENOENT;
++
++	if (offset >= obj->size || min_size > obj->size - offset) {
++		drm_gem_object_put(obj);
++		return -EINVAL;
++	}
++
++	for (i = 0; i < job->bo_count; i++)
++		if (job->bos[i] == obj)
++			break;
++	if (i < job->bo_count)
++		drm_gem_object_put(obj);	/* already referenced */
++	else
++		job->bos[job->bo_count++] = obj;
++
++	dma = to_drm_gem_dma_obj(obj);
++	job->addr[buf] = lower_32_bits(dma->dma_addr + offset);
++	if (objp)
++		*objp = obj;
++	return 0;
++}
++
++int blai_ioctl_submit(struct drm_device *ddev, void *data,
++		      struct drm_file *file)
++{
++	struct blai_file_priv *priv = file->driver_priv;
++	struct drm_blai_submit *args = data;
++	struct blai_job *job;
++	int ret;
++
++	/*
++	 * The NPU is a bus master without an IOMMU and the instruction stream
++	 * holds offsets the driver cannot check yet: a job can read and write
++	 * any memory below 4 GiB.
++	 */
++	if (!capable(CAP_SYS_RAWIO))
++		return -EPERM;
++
++	if (args->flags & ~(DRM_BLAI_SUBMIT_RESUME | DRM_BLAI_SUBMIT_ACT_TABLE) ||
++	    args->general_cfg & ~DRM_BLAI_CFG_MASK ||
++	    args->tf_cfg0 & ~DRM_BLAI_TF_TFLITE ||
++	    args->relu_n > FIELD_MAX(BLAI_RELU_N) || args->pad ||
++	    !args->patch_size || args->inst_offset % 16)
++		return -EINVAL;
++
++	job = kzalloc_obj(*job);
++	if (!job)
++		return -ENOMEM;
++	kref_init(&job->refcount);
++	job->bdev = to_blai_device(ddev);
++	job->owner = priv->id;
++	job->flags = args->flags;
++	job->patch_size = args->patch_size;
++	job->general_cfg = args->general_cfg;
++	job->relu_n = args->relu_n;
++	job->tf_cfg0 = args->tf_cfg0;
++
++	if ((args->flags & DRM_BLAI_SUBMIT_ACT_TABLE) &&
++	    copy_from_user(job->act_table, u64_to_user_ptr(args->act_table),
++			   sizeof(job->act_table))) {
++		ret = -EFAULT;
++		goto out_free;
++	}
++
++	job->done_fence = kzalloc_obj(*job->done_fence);
++	if (!job->done_fence) {
++		ret = -ENOMEM;
++		goto out_free;
++	}
++
++	ret = blai_job_add_bo(job, file, args->inst_bo, args->inst_offset, 16,
++			      BLAI_BUF_INST, NULL);
++	if (!ret)
++		ret = blai_job_add_bo(job, file, args->weight_bo,
++				      args->weight_offset, 0, BLAI_BUF_WEIGHT,
++				      NULL);
++	if (!ret)
++		ret = blai_job_add_bo(job, file, args->bias_bo,
++				      args->bias_offset, 0, BLAI_BUF_BIAS, NULL);
++	if (!ret)
++		ret = blai_job_add_bo(job, file, args->data_bo,
++				      args->data_offset, args->patch_size,
++				      BLAI_BUF_DATA, &job->data_bo);
++	if (ret)
++		goto out_free;
++
++	ret = drm_sched_job_init(&job->base, &priv->entity, 1, NULL,
++				 file->client_id);
++	if (ret)
++		goto out_free;
++
++	ret = blai_job_push(job);
++	if (ret) {
++		drm_sched_job_cleanup(&job->base);
++		goto out_free;
++	}
++
++	blai_job_put(job);
++	return 0;
++
++out_free:
++	blai_job_err_cleanup(job);
++	return ret;
++}
+diff --git a/include/uapi/drm/blai_accel.h b/include/uapi/drm/blai_accel.h
+new file mode 100644
+index 000000000000..ecde8c91e979
+--- /dev/null
++++ b/include/uapi/drm/blai_accel.h
+@@ -0,0 +1,158 @@
++/* SPDX-License-Identifier: MIT */
++/*
++ * Bouffalo Lab BL808 BLAI-100 NPU accelerator uAPI
++ */
++#ifndef _BLAI_ACCEL_H_
++#define _BLAI_ACCEL_H_
++
++#include "drm.h"
++
++#if defined(__cplusplus)
++extern "C" {
++#endif
++
++/*
++ * The BLAI-100 runs an instruction stream from memory until it reaches an
++ * instruction with a halt flag, then raises its interrupt. Operations the
++ * NPU cannot do are left to the CPU between two halts; the NPU then
++ * resumes at the instruction after the halt. One job here is one such
++ * segment: from START (or RESUME) to the next halt.
++ *
++ * The NPU has no IOMMU. Buffers are physically contiguous and the stream
++ * holds offsets relative to the base addresses a job sets up.
++ */
++
++enum drm_blai_ioctl_id {
++	DRM_BLAI_BO_CREATE = 0,
++	DRM_BLAI_BO_MMAP_OFFSET,
++	DRM_BLAI_BO_WAIT,
++	DRM_BLAI_SUBMIT,
++};
++
++/**
++ * struct drm_blai_bo_create - Create a buffer object
++ *
++ * The memory is cached for the CPU. The driver writes the CPU cache back
++ * before a job that uses the buffer starts, and invalidates it for the
++ * job's data buffer when the job ends, so user space needs no cache
++ * maintenance as long as it only touches buffers between jobs (wait with
++ * DRM_IOCTL_BLAI_BO_WAIT first).
++ */
++struct drm_blai_bo_create {
++	/** @size: Requested size, rounded up to the page size on return. */
++	__u64 size;
++	/** @flags: Must be 0. */
++	__u32 flags;
++	/** @handle: Returned GEM handle. */
++	__u32 handle;
++};
++
++/**
++ * struct drm_blai_bo_mmap_offset - Get the fake offset to mmap a BO with
++ */
++struct drm_blai_bo_mmap_offset {
++	/** @handle: GEM handle. */
++	__u32 handle;
++	/** @pad: Must be 0. */
++	__u32 pad;
++	/** @offset: Returned offset for mmap() on the accel device. */
++	__u64 offset;
++};
++
++/**
++ * struct drm_blai_bo_wait - Wait for the jobs that use a BO
++ */
++struct drm_blai_bo_wait {
++	/** @handle: GEM handle. */
++	__u32 handle;
++	/** @pad: Must be 0. */
++	__u32 pad;
++	/** @timeout_ns: Absolute CLOCK_MONOTONIC timeout. */
++	__s64 timeout_ns;
++};
++
++/* drm_blai_submit.flags */
++/*
++ * Continue after the halt that ended the previous job, instead of starting
++ * the stream from the beginning. Only accepted when the previous job on the
++ * NPU came from the same file, used the same buffers and ended at a halt.
++ * The address registers keep their values; the configuration registers
++ * (general_cfg, relu_n, tf_cfg0, act_table) are written again.
++ */
++#define DRM_BLAI_SUBMIT_RESUME		(1 << 0)
++/* Load the activation table from @act_table before the job runs. */
++#define DRM_BLAI_SUBMIT_ACT_TABLE	(1 << 1)
++
++/*
++ * drm_blai_submit.general_cfg: the GENERAL_CFG bits user space may set.
++ * The other fields keep their reset values.
++ */
++#define DRM_BLAI_CFG_UNSIGNED_INPUT	(1 << 0)	/* IMGI_UNSGN */
++#define DRM_BLAI_CFG_IMG_IN_MODE(x)	(((x) & 0x3) << 8)
++#define DRM_BLAI_CFG_MASK		0x00000301
++
++/* drm_blai_submit.tf_cfg0: the only TF_CFG0 bit user space may set */
++#define DRM_BLAI_TF_TFLITE		(1u << 31)
++
++#define DRM_BLAI_ACT_TABLE_WORDS	64
++
++/**
++ * struct drm_blai_submit - Queue one NPU segment
++ *
++ * Every buffer is given as a GEM handle plus a byte offset into it; the
++ * same BO may be used for several of them. The job reads the instruction,
++ * weight and bias buffers and reads and writes the data buffer, which
++ * holds the feature map "patches" (@patch_size bytes each) the stream
++ * refers to by number.
++ *
++ * Wait for the job with DRM_IOCTL_BLAI_BO_WAIT on @data_bo.
++ */
++struct drm_blai_submit {
++	/** @flags: DRM_BLAI_SUBMIT_* */
++	__u32 flags;
++	/** @inst_bo: Instruction stream (16-byte instructions). */
++	__u32 inst_bo;
++	/** @inst_offset: Byte offset of the stream, 16-byte aligned. */
++	__u32 inst_offset;
++	/** @weight_bo: Weights. */
++	__u32 weight_bo;
++	/** @weight_offset: Byte offset of the weights. */
++	__u32 weight_offset;
++	/** @bias_bo: Biases. */
++	__u32 bias_bo;
++	/** @bias_offset: Byte offset of the biases. */
++	__u32 bias_offset;
++	/** @data_bo: Feature map patches (input and output). */
++	__u32 data_bo;
++	/** @data_offset: Byte offset of patch 0. */
++	__u32 data_offset;
++	/** @patch_size: Size of one patch in bytes (DM1). */
++	__u32 patch_size;
++	/** @general_cfg: DRM_BLAI_CFG_* bits. */
++	__u32 general_cfg;
++	/** @relu_n: Upper limit of the clipped ReLU (INT_CFG RELU_N), 0..31. */
++	__u32 relu_n;
++	/** @tf_cfg0: TF_CFG0, DRM_BLAI_TF_TFLITE selects TFLite arithmetic. */
++	__u32 tf_cfg0;
++	/** @pad: Must be 0. */
++	__u32 pad;
++	/**
++	 * @act_table: User pointer to DRM_BLAI_ACT_TABLE_WORDS __u32 words,
++	 * used with DRM_BLAI_SUBMIT_ACT_TABLE.
++	 */
++	__u64 act_table;
++};
++
++#define DRM_IOCTL_BLAI(dir, id, type) \
++	DRM_IO##dir(DRM_COMMAND_BASE + DRM_BLAI_##id, struct drm_blai_##type)
++
++#define DRM_IOCTL_BLAI_BO_CREATE	DRM_IOCTL_BLAI(WR, BO_CREATE, bo_create)
++#define DRM_IOCTL_BLAI_BO_MMAP_OFFSET	DRM_IOCTL_BLAI(WR, BO_MMAP_OFFSET, bo_mmap_offset)
++#define DRM_IOCTL_BLAI_BO_WAIT		DRM_IOCTL_BLAI(W, BO_WAIT, bo_wait)
++#define DRM_IOCTL_BLAI_SUBMIT		DRM_IOCTL_BLAI(W, SUBMIT, submit)
++
++#if defined(__cplusplus)
++}
++#endif
++
++#endif /* _BLAI_ACCEL_H_ */
+-- 
+2.43.0
+
