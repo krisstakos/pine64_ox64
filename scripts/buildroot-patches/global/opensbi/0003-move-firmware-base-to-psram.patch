@@ -1,0 +1,35 @@
+From: ox64 env <noreply@example.invalid>
+Subject: [PATCH] platform: generic: move the firmware to PSRAM 0x53800000
+
+OpenBouffalo puts OpenSBI at 0x3ef80000, inside the D0 L2 SRAM window
+(BL808_DRAM_BASE 0x3ef80000, 512K) that the M0 boot code builds from the
+multimedia SRAM blocks it releases to the CPU
+(GLB_Set_DSP_L2SRAM_Available_Size(3, 1, 1, 1)). The BLAI-100 NPU needs
+its block back (MM_MISC vram_ctrl blai_sram_rel = 0), and taking a block
+out of the window hangs the D0 whether OpenSBI sits at 0x3ef80000 or at
+0x3efc0000: the window is stacked, not a set of fixed blocks, so nothing
+resident in it survives a change.
+
+Run OpenSBI from PSRAM instead. U-Boot's memory ends at 0x53f00000 (the
+M0 owns the last 1M) and U-Boot relocates itself just below that; the
+kernel loads at 0x50200000 and the DTB at 0x51ff8000. 0x53800000 is
+clear of all of them and 256K aligned. OpenSBI adds its mmode_resv0
+reserved-memory node for the region itself and U-Boot copies it into
+the kernel's DT. The d0_lowload copies OpenSBI to the same address
+(scripts/lowload-patches/OBLFR).
+---
+ platform/generic/objects.mk | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/platform/generic/objects.mk b/platform/generic/objects.mk
+--- a/platform/generic/objects.mk
++++ b/platform/generic/objects.mk
+@@ -22,7 +22,7 @@ platform-objs-y += platform.o
+ platform-objs-y += platform_override_modules.o
+ 
+ # Blobs to build
+-FW_TEXT_START=0x3ef80000
++FW_TEXT_START=0x53800000
+ FW_DYNAMIC=y
+ FW_JUMP=y
+ ifeq ($(PLATFORM_RISCV_XLEN), 32)
