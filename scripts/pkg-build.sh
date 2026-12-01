@@ -70,7 +70,7 @@ prepare() {
 	if [ ${#kopts[@]} -gt 0 ]; then
 		[ -f "$KOUT/.config" ] || die "$KOUT/.config missing: build the kernel once first"
 		cat "$KFRAG" >> "$KOUT/.config"
-		kmake -s olddefconfig
+		kmake -s olddefconfig 2>&1 | { grep -v "warning: override: reassigning" || true; } >&2
 		for a in "${kopts[@]}"; do
 			sym=${a%%=*}; val=${a#*=}
 			if [ "$val" = n ]; then

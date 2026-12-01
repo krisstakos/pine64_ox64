@@ -166,6 +166,6 @@ if [ $kernel_inst = 1 ]; then
 	board sync
 	echo ">> new Image + DTB in /boot (old ones: *.pre-pkg); reboot to use them"
 fi
-grep -E '^/etc/init.d/S' "$WORK/send" | sed 's/^/>> new init script (starts at boot; now: & start): /' || true
+grep -E '^/etc/init.d/S' "$WORK/send" | while read -r s; do echo ">> new init script $s: runs at boot (start it now: $s start)"; done || true
 board sync
 echo ">> done"
