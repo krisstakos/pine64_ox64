@@ -21,7 +21,7 @@ kmake() { make -C "$KSRC" O="$KOUT" ARCH=riscv CROSS_COMPILE=riscv64-linux-gnu- 
 die() { echo "!! $*" >&2; exit 1; }
 
 # buildroot package directories (package name = directory name)
-pkg_dirs() { find "$BR/package" "$EXT/package" -mindepth 1 -maxdepth 2 -name '*.mk' -printf '%h\n' 2>/dev/null; }
+pkg_dirs() { find "$BR/package" "$EXT/package" -mindepth 2 -maxdepth 2 -name '*.mk' -printf '%h\n' 2>/dev/null; }
 pkg_dir() { pkg_dirs | awk -F/ -v p="$1" '$NF == p' | head -1; }
 pkg_sym() { echo "BR2_PACKAGE_$(tr 'a-z-.' 'A-Z__' <<<"$1")"; }
 
@@ -29,7 +29,7 @@ search() {
 	local t=${1:?search term} d prompt sym
 	for d in $(pkg_dirs | sort -t/ -k6); do
 		[ -f "$d/Config.in" ] || continue
-		prompt=$(grep -m1 -E '^\s*bool "' "$d/Config.in" | sed -E 's/^\s*bool "(.*)"/\1/')
+		prompt=$(grep -m1 -E '^\s*bool "' "$d/Config.in" | sed -E 's/^\s*bool "(.*)"/\1/') || true
 		sym=$(pkg_sym "$(basename "$d")")
 		if grep -qi -- "$t" <<<"$(basename "$d") $prompt"; then
 			printf '%-24s %-40s %s\n' "$(basename "$d")" "$prompt" \
