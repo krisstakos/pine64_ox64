@@ -146,8 +146,12 @@ static void m2d_put(const uint8_t *pkt, uint32_t len)
 		uint32_t rd = shm_rd(OFF_M2D_RD), wr = shm_rd(OFF_M2D_WR);
 		uint32_t space, tail;
 
-		if (!index_ok(rd)) {
-			/* D0 not attached or confused: drop */
+		if (!index_ok(rd) || !index_ok(wr)) {
+			/*
+			 * D0 not attached, or the window was overwritten:
+			 * drop, and never write outside the ring. D0 sees the
+			 * bad index and restarts us.
+			 */
 			return;
 		}
 		space = RING_SIZE - 4 - used(rd, wr);
