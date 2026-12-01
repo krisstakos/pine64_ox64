@@ -33,6 +33,11 @@ Board (on host)
   sd-kernel <dev>       Copy out/kernel Image + DTB (+modules) onto an existing SD card
   sd-rootfs <dev>       Replace the SD card's rootfs (p3) with out/images/rootfs.tar, keeping /lib/modules
   console [port]        Serial console at 2000000 baud (Linux console = GPIO16/17)
+  pkg search <term>     Find buildroot packages
+  pkg install [-n] [--kernel] <package|CONFIG_X=m>...
+                        Build packages / kernel modules and install them on the
+                        running board over SSH (OX64_HOST, SSHPASS); also adds
+                        them to the next SD image. See scripts/pkg.sh
 
 Default serial port: $PORT_DEFAULT (override with OX64_PORT)
 EOF
@@ -93,6 +98,7 @@ case "$cmd" in
     sdcard)  exec "$TOP/scripts/sdcard.sh" image "$@" ;;
     sd-kernel) exec "$TOP/scripts/sdcard.sh" kernel "$@" ;;
     sd-rootfs) exec "$TOP/scripts/sdcard.sh" rootfs "$@" ;;
+    pkg)     need_image; exec "$TOP/scripts/pkg.sh" "$@" ;;
     console)
         port="${1:-$PORT_DEFAULT}"
         if command -v picocom >/dev/null; then exec picocom -b 2000000 "$port"

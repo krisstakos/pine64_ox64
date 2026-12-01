@@ -221,6 +221,8 @@ case "${1:-help}" in
     fi
     # options for the drivers developed here (see scripts/kernel-ox64.config)
     cat /work/scripts/kernel-ox64.config >> "$KOUT/.config"
+    # options added by `./ox64 pkg install CONFIG_X=m`
+    [ ! -f /work/scripts/kernel-pkg.config ] || cat /work/scripts/kernel-pkg.config >> "$KOUT/.config"
     kmake olddefconfig
     for opt in ARCH_BOUFFALOLAB SOC_BOUFFALOLAB SERIAL_BFLB SERIAL_BFLB_CONSOLE MMC_SDHCI_BFLB \
                PINCTRL_BFLB_GPIO BFLB_IPC I2C_BFLB I2C_CHARDEV SPI_BFLB SPI_SPIDEV USB_FOTG210_HCD USB_FOTG210_UDC \
