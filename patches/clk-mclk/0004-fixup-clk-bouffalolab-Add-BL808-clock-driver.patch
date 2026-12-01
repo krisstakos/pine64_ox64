@@ -1,0 +1,182 @@
+From a6699cfa9f2fa5c3fb5de817d825a34502d875a7 Mon Sep 17 00:00:00 2001
+From: ox64-dev <ox64-dev@example.invalid>
+Date: Tue, 01 Dec 2026 08:22:22 +0000
+Subject: [PATCH 4/5] fixup! clk: bouffalolab: Add BL808 clock driver
+
+Add the four chip clock outputs (GLB_DIG_CLK_CFG2), which the GPIO
+clock-out function drives: GPIO n carries output n % 4. Each can take the
+camera reference clock, which is how a sensor gets its MCLK. The others
+are the I2S clock, the audio ADC/DAC clocks, the crystal and the 32/48 MHz
+PLL outputs; the ones that are not modelled are orphan selections.
+
+Muxes were read-only. Add a writable variant, so that a rate request on
+the camera reference clock or a clock output can switch the parent.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/clk/bouffalolab/clk-bl808.c | 83 ++++++++++++++++++++++++-----
+ 1 file changed, 71 insertions(+), 12 deletions(-)
+
+diff --git a/drivers/clk/bouffalolab/clk-bl808.c b/drivers/clk/bouffalolab/clk-bl808.c
+index 7194a77164d6..43c747689b59 100644
+--- a/drivers/clk/bouffalolab/clk-bl808.c
++++ b/drivers/clk/bouffalolab/clk-bl808.c
+@@ -47,6 +47,7 @@
+ #define GLB_CGEN_CFG1		0x584
+ #define GLB_CGEN_CFG2		0x588
+ #define GLB_DIG_CLK_CFG1	0x254
++#define GLB_DIG_CLK_CFG2	0x258
+ #define GLB_I2S_CFG0		0x190
+ #define GLB_SPI_CFG0		0x1b0
+ #define GLB_AUDIO_CFG0		0x340
+@@ -61,15 +62,15 @@
+ #define MM_CLK_CTRL_PERI3	0x18
+ 
+ /* internal clocks, after the exported IDs */
+-#define GLB_M_SEC		(BL808_GLB_CAM_REF + 1)
+-#define GLB_M_DMA		(BL808_GLB_CAM_REF + 2)
+-#define GLB_MCU_PLL		(BL808_GLB_CAM_REF + 3)
+-#define GLB_MCU_ROOT		(BL808_GLB_CAM_REF + 4)
+-#define GLB_MCU_HCLK		(BL808_GLB_CAM_REF + 5)
+-#define GLB_MCU_PBCLK		(BL808_GLB_CAM_REF + 6)
+-#define GLB_MCU_UART_SEL	(BL808_GLB_CAM_REF + 7)
+-#define GLB_NR_EXPORTED		(BL808_GLB_CAM_REF + 1)
+-#define GLB_NR_CLKS		(BL808_GLB_CAM_REF + 8)
++#define GLB_M_SEC		(BL808_GLB_CLK_OUT3 + 1)
++#define GLB_M_DMA		(BL808_GLB_CLK_OUT3 + 2)
++#define GLB_MCU_PLL		(BL808_GLB_CLK_OUT3 + 3)
++#define GLB_MCU_ROOT		(BL808_GLB_CLK_OUT3 + 4)
++#define GLB_MCU_HCLK		(BL808_GLB_CLK_OUT3 + 5)
++#define GLB_MCU_PBCLK		(BL808_GLB_CLK_OUT3 + 6)
++#define GLB_MCU_UART_SEL	(BL808_GLB_CLK_OUT3 + 7)
++#define GLB_NR_EXPORTED		(BL808_GLB_CLK_OUT3 + 1)
++#define GLB_NR_CLKS		(BL808_GLB_CLK_OUT3 + 8)
+ 
+ #define MM_RC32M		(BL808_MM_SPI + 1)
+ #define MM_CPU_SEL		(BL808_MM_SPI + 2)
+@@ -217,7 +218,7 @@ static const struct clk_ops bl808_pll_ops = {
+ 	.set_rate = bl808_pll_set_rate,
+ };
+ 
+-/* ---- read-only mux ---- */
++/* ---- mux, read-only unless the clock is meant to be switched ---- */
+ 
+ struct bl808_mux {
+ 	struct clk_hw hw;
+@@ -246,6 +247,29 @@ static const struct clk_ops bl808_mux_ops = {
+ 	.determine_rate = clk_hw_determine_rate_no_reparent,
+ };
+ 
++static int bl808_mux_set_parent(struct clk_hw *hw, u8 index)
++{
++	struct bl808_mux *mux = to_bl808_mux(hw);
++	u32 mask = GENMASK(mux->width - 1, 0), val = index;
++
++	if (mux->table) {
++		for (val = 0; val <= mask; val++)
++			if (mux->table[val] == index)
++				break;
++		if (val > mask)
++			return -EINVAL;
++	}
++
++	return regmap_update_bits(mux->map, mux->reg, mask << mux->shift,
++				  val << mux->shift);
++}
++
++static const struct clk_ops bl808_mux_rw_ops = {
++	.get_parent = bl808_mux_get_parent,
++	.set_parent = bl808_mux_set_parent,
++	.determine_rate = __clk_mux_determine_rate,
++};
++
+ /* ---- divider ---- */
+ 
+ struct bl808_div {
+@@ -420,6 +444,7 @@ struct bl808_clk_desc {
+ 	u8 mux_width;
+ 	const u8 *mux_table;
+ 	bool mux_pds;		/* the mux register is in PDS, not GLB */
++	bool mux_rw;		/* rate requests may switch the parent */
+ 
+ 	u32 div_reg;
+ 	u8 div_shift;
+@@ -515,6 +540,25 @@ static const char * const bl808_glb_inputs[] = {
+ 	"cpupll_div5",
+ };
+ 
++/*
++ * Chip clock outputs, the GPIO "clock out" function: GPIO n drives output
++ * n % 4. Register values the table maps to BL808_NO_PARENT pick clocks
++ * that are not modelled (and "none" on output 3).
++ */
++#define BL808_NO_PARENT		0xff
++
++static const u8 bl808_clk_out1_table[] = { 0, 1, BL808_NO_PARENT,
++					   BL808_NO_PARENT };
++static const u8 bl808_clk_out3_table[] = { 0, 1, BL808_NO_PARENT, 2 };
++
++#define CLK_OUT(_id, _n, _name, _table, _nparents, ...)			\
++	{ .type = BL808_COMPOSITE, .id = _id, .name = _name,		\
++	  .parents = { __VA_ARGS__ }, .num_parents = _nparents,		\
++	  .flags = CLK_SET_RATE_PARENT, .mux_reg = GLB_DIG_CLK_CFG2,	\
++	  .mux_shift = 2 * (_n), .mux_width = 2, .mux_table = _table,	\
++	  .mux_rw = true, .div_en_bit = -1, .gate_reg = GLB_DIG_CLK_CFG2, \
++	  .gate_mask = BIT(8 + (_n)) }
++
+ #define GLB_DIV_GATE(_id, _name, _parent, _reg, _shift, _width, _gbit,	\
+ 		     _flags)						\
+ 	DIV_GATE(_id, _name, _parent, _reg, _shift, _width, 0, _reg,	\
+@@ -644,9 +688,23 @@ static const struct bl808_clk_desc bl808_glb_clks[] = {
+ 		       EXT(GLB_IN_CPUPLL_DIV4) },
+ 	  .num_parents = 3, .flags = CLK_SET_RATE_GATE | CLK_SET_PARENT_GATE,
+ 	  .mux_reg = GLB_CAM_CFG0, .mux_shift = 28, .mux_width = 2,
++	  .mux_rw = true,
+ 	  .div_reg = GLB_CAM_CFG0, .div_shift = 30, .div_width = 2,
+ 	  .div_en_bit = -1, .gate_reg = GLB_CAM_CFG0, .gate_mask = BIT(27) },
+ 
++	CLK_OUT(BL808_GLB_CLK_OUT0, 0, "glb_clk_out0", NULL, 4,
++		BL808_GLB_CAM_REF, BL808_GLB_I2S, BL808_GLB_AUDIO_ADC,
++		BL808_GLB_AUDIO_DAC),
++	/* 2 and 3 are the audio ADC/DAC 128 fs clocks */
++	CLK_OUT(BL808_GLB_CLK_OUT1, 1, "glb_clk_out1", bl808_clk_out1_table, 2,
++		BL808_GLB_CAM_REF, BL808_GLB_I2S),
++	/* the analog crystal clock, and the 32 MHz PLL output */
++	CLK_OUT(BL808_GLB_CLK_OUT2, 2, "glb_clk_out2", NULL, 4,
++		BL808_GLB_CAM_REF, BL808_GLB_I2S, EXT(GLB_IN_XTAL),
++		BL808_GLB_WIFIPLL_DIV30),
++	CLK_OUT(BL808_GLB_CLK_OUT3, 3, "glb_clk_out3", bl808_clk_out3_table, 3,
++		BL808_GLB_CAM_REF, BL808_GLB_I2S, BL808_GLB_WIFIPLL_DIV20),
++
+ 	/* bus clock gates, as GLB_PER_Clock_UnGate() of the vendor SDK */
+ 	GATE(GLB_M_SEC, "m_sec", GLB_CGEN_CFG0, BIT(2)),
+ 	GATE(GLB_M_DMA, "m_dma", GLB_CGEN_CFG0, BIT(3)),
+@@ -795,7 +853,7 @@ static struct clk_hw *bl808_register_composite(struct bl808_ctrl *ctrl,
+ {
+ 	struct device *dev = ctrl->dev;
+ 	struct clk_hw *mux_hw = NULL, *div_hw = NULL, *gate_hw = NULL;
+-	const struct clk_ops *div_ops = NULL;
++	const struct clk_ops *mux_ops = NULL, *div_ops = NULL;
+ 	unsigned long flags = d->flags;
+ 
+ 	if (d->mux_width) {
+@@ -810,6 +868,7 @@ static struct clk_hw *bl808_register_composite(struct bl808_ctrl *ctrl,
+ 		mux->width = d->mux_width;
+ 		mux->table = d->mux_table;
+ 		mux_hw = &mux->hw;
++		mux_ops = d->mux_rw ? &bl808_mux_rw_ops : &bl808_mux_ops;
+ 	}
+ 
+ 	if (d->div_width) {
+@@ -851,7 +910,7 @@ static struct clk_hw *bl808_register_composite(struct bl808_ctrl *ctrl,
+ 		flags |= CLK_SET_RATE_PARENT;
+ 
+ 	return devm_clk_hw_register_composite_pdata(dev, d->name, pd,
+-			d->num_parents, mux_hw, mux_hw ? &bl808_mux_ops : NULL,
++			d->num_parents, mux_hw, mux_ops,
+ 			div_hw, div_ops, gate_hw,
+ 			gate_hw ? &bl808_gate_ops : NULL, flags);
+ }
+-- 
+2.43.0
+

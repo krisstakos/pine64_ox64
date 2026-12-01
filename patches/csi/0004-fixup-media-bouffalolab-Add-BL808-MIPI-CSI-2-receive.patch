@@ -1,0 +1,174 @@
+From e8c2d1c7898a0ee7110faac0ddfbed3377e0a345 Mon Sep 17 00:00:00 2001
+From: ox64-dev <ox64-dev@example.invalid>
+Date: Tue, 01 Dec 2026 08:54:55 +0000
+Subject: [PATCH 4/4] fixup! media: bouffalolab: Add BL808 MIPI CSI-2 receiver
+ and capture driver
+
+Use hardware mode with frame wrap. In software mode the writer keeps a
+running pointer and wraps it only at ADDR + MEM_BCNT, so a new DVP_ADDR
+does not start the next frame at the new buffer: frames after the first
+switch landed at old base + n * frame size. With HW_MODE_FWRAP each frame
+starts at the DVP_ADDR latched at its start.
+
+Since the latch happens at frame start, the frame after a popped one is
+already being written to the buffer then in DVP_ADDR. Hold that buffer
+back and steer the next frame elsewhere once per interrupt.
+
+Board-tested with the TSRC pattern: YUYV, NV12, SBGGR8, SBGGR10, 2..4
+buffers, all frames complete with no strays.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../media/platform/bouffalolab/bl808-csi.c    | 65 +++++++++++++------
+ 1 file changed, 44 insertions(+), 21 deletions(-)
+
+diff --git a/drivers/media/platform/bouffalolab/bl808-csi.c b/drivers/media/platform/bouffalolab/bl808-csi.c
+index d349f381679a..f75a6011450a 100644
+--- a/drivers/media/platform/bouffalolab/bl808-csi.c
++++ b/drivers/media/platform/bouffalolab/bl808-csi.c
+@@ -162,11 +162,12 @@
+ #define DVP(n)				((n) * 0x100)
+ #define DVP_CFG				0x00
+ #define  DVP_EN				BIT(0)
+-#define  DVP_SW_MODE			BIT(1)
++#define  DVP_SW_MODE			BIT(1)	/* unused: see cam_writer_setup() */
+ #define  DVP_FRAME_POL			BIT(2)
+ #define  DVP_LINE_POL			BIT(3)
+ #define  DVP_XLEN			GENMASK(6, 4)
+ #define  DVP_XLEN_INCR16		3
++#define  DVP_HW_FWRAP			BIT(11)
+ #define  DVP_DATA_MODE			GENMASK(18, 16)
+ #define  DVP_DATA_16BIT			0
+ #define  DVP_DATA_8BIT			4
+@@ -298,7 +299,7 @@ struct cam_dev {
+ 	spinlock_t irqlock;		/* everything below */
+ 	struct list_head queued;	/* waiting for the writers */
+ 	struct list_head hw;		/* programmed, oldest first */
+-	struct cam_buffer *cur;		/* where the writers store now */
++	struct cam_buffer *cur;		/* in DVP_ADDR, last of hw */
+ 	u32 sequence;
+ 	u32 frame_us;
+ 	ktime_t last_frame;
+@@ -361,15 +362,21 @@ static void cam_writer_setup(struct cam_dev *cam, unsigned int n, u32 bytes,
+ 	void __iomem *d = cam->dvp + DVP(n);
+ 	u32 st;
+ 
++	/*
++	 * Hardware mode with frame wrap: every frame starts at the DVP_ADDR
++	 * value latched when the frame begins. In software mode the writer
++	 * instead keeps a running pointer that only wraps at the end of the
++	 * ring, so a new DVP_ADDR does not take effect at a frame boundary.
++	 */
+ 	writel(0, d + DVP_CFG);
+-	writel(DVP_SW_MODE | DVP_FRAME_POL | DVP_LINE_POL |
++	writel(DVP_HW_FWRAP | DVP_FRAME_POL | DVP_LINE_POL |
+ 	       FIELD_PREP(DVP_XLEN, DVP_XLEN_INCR16) |
+ 	       FIELD_PREP(DVP_WAIT_CNT, 0x40) | mode, d + DVP_CFG);
+ 	st = readl(d + DVP_STATUS) &
+ 	     ~(DVP_FRAME_CNT_TRGR | DVP_INT_NORMAL_EN | DVP_INT_MEM_EN |
+ 	       DVP_INT_FRAME_EN | DVP_INT_FIFO_EN);
+ 	writel(st | FIELD_PREP(DVP_FRAME_CNT_TRGR, 1) | ints, d + DVP_STATUS);
+-	/* A ring of exactly one frame: every frame starts at DVP_ADDR */
++	/* A ring of one frame keeps even a runaway frame inside the buffer */
+ 	writel(bytes / CAM_DMA_ALIGN, d + DVP_MEM_BCNT);
+ 	writel(bytes, d + DVP_FRAME_BYTES);
+ 	writel(FIELD_PREP(DVP_CROP_START, 0) |
+@@ -382,7 +389,7 @@ static unsigned int cam_num_writers(const struct cam_dev *cam)
+ 	return cam->fmt->nv12 ? 2 : 1;
+ }
+ 
+-/* Point the writers at a buffer; frames that start from now on land there */
++/* Point the writers at a buffer; it is latched when the next frame starts */
+ static void cam_writer_set_buffer(struct cam_dev *cam, struct cam_buffer *buf)
+ {
+ 	writel(buf->addr, cam->dvp + DVP(0) + DVP_ADDR);
+@@ -668,10 +675,16 @@ static void cam_buffer_done(struct cam_dev *cam, struct cam_buffer *buf,
+ 	vb2_buffer_done(&buf->vb.vb2_buf, state);
+ }
+ 
+-/* A frame was stored at addr: hand its buffer out if a new one is ready */
++/*
++ * A frame was stored at addr. The writers latch DVP_ADDR when a frame
++ * starts, so by the time the frame is popped the next one is usually
++ * already being written to cam->cur. That buffer is held back until a
++ * frame has started somewhere else; only the buffers before it in hw are
++ * finished.
++ */
+ static void cam_frame_done(struct cam_dev *cam, u32 addr)
+ {
+-	struct cam_buffer *buf, *tmp, *found = NULL, *next;
++	struct cam_buffer *buf, *tmp, *found = NULL;
+ 	ktime_t now = ktime_get();
+ 
+ 	if (cam->last_frame)
+@@ -685,36 +698,44 @@ static void cam_frame_done(struct cam_dev *cam, u32 addr)
+ 		}
+ 	}
+ 	if (!found) {
+-		/* Written after its buffer was handed out: a late switch */
+ 		cam->stray++;
+-		dev_warn_ratelimited(cam->dev, "frame at %#x outside the ring\n",
++		dev_warn_ratelimited(cam->dev, "frame at unknown address %#x\n",
+ 				     addr);
+ 		goto out;
+ 	}
+ 
+-	if (found == cam->cur) {
+-		next = list_first_entry_or_null(&cam->queued,
+-						struct cam_buffer, list);
+-		if (!next) {
+-			cam->dropped++;
+-			goto out;
+-		}
+-		list_move_tail(&next->list, &cam->hw);
+-		cam_writer_set_buffer(cam, next);
+-		cam->cur = next;
+-	}
+-
+ 	/* Buffers programmed before this one never got a frame */
+ 	list_for_each_entry_safe(buf, tmp, &cam->hw, list) {
+ 		if (buf == found)
+ 			break;
+ 		list_move(&buf->list, &cam->queued);
+ 	}
++
++	if (found == cam->cur) {
++		/* The frame in progress overwrites it */
++		cam->dropped++;
++		goto out;
++	}
+ 	cam_buffer_done(cam, found, VB2_BUF_STATE_DONE);
+ out:
+ 	cam->sequence++;
+ }
+ 
++/* Once only cam->cur is left in hw, steer the next frame to a new buffer */
++static void cam_next_buffer(struct cam_dev *cam)
++{
++	struct cam_buffer *next;
++
++	if (!list_is_singular(&cam->hw))
++		return;
++	next = list_first_entry_or_null(&cam->queued, struct cam_buffer, list);
++	if (!next)
++		return;
++	list_move_tail(&next->list, &cam->hw);
++	cam_writer_set_buffer(cam, next);
++	cam->cur = next;
++}
++
+ static irqreturn_t cam_dvp_irq(int irq, void *data)
+ {
+ 	struct cam_dev *cam = data;
+@@ -743,6 +764,8 @@ static irqreturn_t cam_dvp_irq(int irq, void *data)
+ 			writel(DVP_POP, cam->dvp + DVP(1) + DVP_CTRL);
+ 		cam_frame_done(cam, addr);
+ 	}
++	if (i && cam->streaming)
++		cam_next_buffer(cam);
+ 	spin_unlock(&cam->irqlock);
+ 
+ 	return IRQ_HANDLED;
+-- 
+2.43.0
+

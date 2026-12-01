@@ -1,0 +1,28 @@
+From b2b8ceaf26bf3677f07d4b8bc8325a2ef2316206 Mon Sep 17 00:00:00 2001
+From: ox64-dev <ox64-dev@example.invalid>
+Date: Tue, 01 Dec 2026 08:20:37 +0000
+Subject: [PATCH 1/5] fixup! dt-bindings: clock: Add Bouffalo Lab BL808 clock
+ controllers
+
+Add BL808_GLB_CAM_REF, the camera sensor reference clock.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ include/dt-bindings/clock/bflb,bl808-clk.h | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/include/dt-bindings/clock/bflb,bl808-clk.h b/include/dt-bindings/clock/bflb,bl808-clk.h
+index c7db8975a00b..1253183e83d1 100644
+--- a/include/dt-bindings/clock/bflb,bl808-clk.h
++++ b/include/dt-bindings/clock/bflb,bl808-clk.h
+@@ -62,6 +62,7 @@
+ #define BL808_GLB_MCU_UART		39
+ #define BL808_GLB_GPADC			40
+ #define BL808_GLB_GATE_GPIP		41
++#define BL808_GLB_CAM_REF		42
+ 
+ /* MM_GLB: D0 (multimedia) domain clocks */
+ #define BL808_MM_XCLK			0
+-- 
+2.43.0
+

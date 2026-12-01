@@ -1,0 +1,31 @@
+From 804700d666801258d6f92b7ce10c33caee81f3cf Mon Sep 17 00:00:00 2001
+From: ox64-dev <ox64-dev@example.invalid>
+Date: Tue, 01 Dec 2026 08:22:22 +0000
+Subject: [PATCH 3/5] fixup! dt-bindings: clock: Add Bouffalo Lab BL808 clock
+ controllers
+
+Add BL808_GLB_CLK_OUT0..3, the chip clock outputs.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ include/dt-bindings/clock/bflb,bl808-clk.h | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/include/dt-bindings/clock/bflb,bl808-clk.h b/include/dt-bindings/clock/bflb,bl808-clk.h
+index 1253183e83d1..75cd95b1181e 100644
+--- a/include/dt-bindings/clock/bflb,bl808-clk.h
++++ b/include/dt-bindings/clock/bflb,bl808-clk.h
+@@ -63,6 +63,10 @@
+ #define BL808_GLB_GPADC			40
+ #define BL808_GLB_GATE_GPIP		41
+ #define BL808_GLB_CAM_REF		42
++#define BL808_GLB_CLK_OUT0		43
++#define BL808_GLB_CLK_OUT1		44
++#define BL808_GLB_CLK_OUT2		45
++#define BL808_GLB_CLK_OUT3		46
+ 
+ /* MM_GLB: D0 (multimedia) domain clocks */
+ #define BL808_MM_XCLK			0
+-- 
+2.43.0
+

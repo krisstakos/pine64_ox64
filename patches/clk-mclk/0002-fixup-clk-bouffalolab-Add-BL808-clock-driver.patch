@@ -1,0 +1,76 @@
+From 8d05768e555ecbc50f96b6827725c8fbaa3f78e9 Mon Sep 17 00:00:00 2001
+From: ox64-dev <ox64-dev@example.invalid>
+Date: Tue, 01 Dec 2026 08:20:37 +0000
+Subject: [PATCH 2/5] fixup! clk: bouffalolab: Add BL808 clock driver
+
+Add the camera sensor reference clock (GLB_CAM_CFG0): XCLK, WiFi PLL
+96 MHz or CPU PLL 100 MHz, divided by 1..4, gated. Change source and
+divider only while it is off, as the vendor does. Move the internal
+GLB IDs after it.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/clk/bouffalolab/clk-bl808.c | 33 +++++++++++++++++++++--------
+ 1 file changed, 24 insertions(+), 9 deletions(-)
+
+diff --git a/drivers/clk/bouffalolab/clk-bl808.c b/drivers/clk/bouffalolab/clk-bl808.c
+index 8be816df44e4..7194a77164d6 100644
+--- a/drivers/clk/bouffalolab/clk-bl808.c
++++ b/drivers/clk/bouffalolab/clk-bl808.c
+@@ -50,6 +50,7 @@
+ #define GLB_I2S_CFG0		0x190
+ #define GLB_SPI_CFG0		0x1b0
+ #define GLB_AUDIO_CFG0		0x340
++#define GLB_CAM_CFG0		0x420
+ #define GLB_SDH_CFG0		0x430
+ #define GLB_WIFIPLL_CFG0	0x810
+ #define PDS_CPU_CORE_CFG1	0x114
+@@ -60,15 +61,15 @@
+ #define MM_CLK_CTRL_PERI3	0x18
+ 
+ /* internal clocks, after the exported IDs */
+-#define GLB_M_SEC		(BL808_GLB_GATE_GPIP + 1)
+-#define GLB_M_DMA		(BL808_GLB_GATE_GPIP + 2)
+-#define GLB_MCU_PLL		(BL808_GLB_GATE_GPIP + 3)
+-#define GLB_MCU_ROOT		(BL808_GLB_GATE_GPIP + 4)
+-#define GLB_MCU_HCLK		(BL808_GLB_GATE_GPIP + 5)
+-#define GLB_MCU_PBCLK		(BL808_GLB_GATE_GPIP + 6)
+-#define GLB_MCU_UART_SEL	(BL808_GLB_GATE_GPIP + 7)
+-#define GLB_NR_EXPORTED		(BL808_GLB_GATE_GPIP + 1)
+-#define GLB_NR_CLKS		(BL808_GLB_GATE_GPIP + 8)
++#define GLB_M_SEC		(BL808_GLB_CAM_REF + 1)
++#define GLB_M_DMA		(BL808_GLB_CAM_REF + 2)
++#define GLB_MCU_PLL		(BL808_GLB_CAM_REF + 3)
++#define GLB_MCU_ROOT		(BL808_GLB_CAM_REF + 4)
++#define GLB_MCU_HCLK		(BL808_GLB_CAM_REF + 5)
++#define GLB_MCU_PBCLK		(BL808_GLB_CAM_REF + 6)
++#define GLB_MCU_UART_SEL	(BL808_GLB_CAM_REF + 7)
++#define GLB_NR_EXPORTED		(BL808_GLB_CAM_REF + 1)
++#define GLB_NR_CLKS		(BL808_GLB_CAM_REF + 8)
+ 
+ #define MM_RC32M		(BL808_MM_SPI + 1)
+ #define MM_CPU_SEL		(BL808_MM_SPI + 2)
+@@ -632,6 +633,20 @@ static const struct bl808_clk_desc bl808_glb_clks[] = {
+ 	  .div_width = 6, .div_en_bit = -1, .gate_reg = GLB_ADC_CFG0,
+ 	  .gate_mask = BIT(8) },
+ 
++	/*
++	 * Camera sensor reference clock (MCLK), as GLB_Set_CAM_CLK() of the
++	 * vendor SDK: XCLK, WiFi PLL / 10 (96 MHz) or CPU PLL / 4 (100 MHz),
++	 * divided by n + 1. The vendor turns it off to change the source or
++	 * divider; sensors typically take 24 MHz (96 MHz / 4).
++	 */
++	{ .type = BL808_COMPOSITE, .id = BL808_GLB_CAM_REF, .name = "glb_cam_ref",
++	  .parents = { EXT(GLB_IN_XTAL), BL808_GLB_WIFIPLL_DIV10,
++		       EXT(GLB_IN_CPUPLL_DIV4) },
++	  .num_parents = 3, .flags = CLK_SET_RATE_GATE | CLK_SET_PARENT_GATE,
++	  .mux_reg = GLB_CAM_CFG0, .mux_shift = 28, .mux_width = 2,
++	  .div_reg = GLB_CAM_CFG0, .div_shift = 30, .div_width = 2,
++	  .div_en_bit = -1, .gate_reg = GLB_CAM_CFG0, .gate_mask = BIT(27) },
++
+ 	/* bus clock gates, as GLB_PER_Clock_UnGate() of the vendor SDK */
+ 	GATE(GLB_M_SEC, "m_sec", GLB_CGEN_CFG0, BIT(2)),
+ 	GATE(GLB_M_DMA, "m_dma", GLB_CGEN_CFG0, BIT(3)),
+-- 
+2.43.0
+

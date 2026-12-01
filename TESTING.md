@@ -89,6 +89,7 @@ one build directory.
 | Differential, pins 29 and 34 unconnected: `python3 adc-diff-test.py` (four GPIO level combinations vs the single-ended reads, buffered PWM with signed samples, mixed scan refused) | `adc-bflb` + `dma-bflb` + `pwm-bflb` |
 | `cat /sys/class/thermal/thermal_zone0/{type,temp,mode}`: chip-thermal, 40-70 °C, enabled; `cat /sys/class/hwmon/hwmon0/name` is chip_thermal. During a buffered capture the zone reads ENODATA and is still enabled afterwards | `adc-bflb` + generic-adc-thermal |
 | `python3 dac-selftest.py` (leave pin 29 unconnected): ADC3 reads about 213 mV at code 0 and 1815 mV at code 1023, in a straight line (worst deviation about 1 mV), "OK" | `dac-bflb` + `adc-bflb` |
+| Camera without a sensor: `modprobe bl808-csi`, then `./csi-test -f yuyv -n 20` (also `-f nv12`, `-f ba81`, `-f ba10`, `-p 2`, `-b 2`): every frame reports `untouched words 0` (one line, width / 4 words, for nv12 and ba81: pattern line 238 equals the guard byte), last word = line 479, "0 errors"; sequence gaps are normal because the pattern runs at about 350 fps | `csi-bflb` |
 | Host mode: plug a USB stick in (via an OTG adapter/powered hub); `dmesg` shows "new high-speed USB device", `/dev/sda` appears | `usb-bflb` |
 | `dmesg \| grep -i dma` shows the 2000c000.dma-controller probing; `ls /sys/class/dma/` lists dma0chan0..7 | `dma-bflb` |
 | With the test overlay from the I2S notes: `aplay -l` lists the card; BCLK/FS toggle on a scope during `speaker-test` | `i2s-bflb` (+ `dma-bflb`) |
