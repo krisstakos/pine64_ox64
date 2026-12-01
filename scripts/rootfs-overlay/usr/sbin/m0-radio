@@ -2,8 +2,15 @@
 # Switch the BL808 M0 core between the Wi-Fi and the Bluetooth firmware.
 #
 #   m0-radio wifi | bt | off     switch now
+#   m0-radio toggle              Wi-Fi <-> Bluetooth
 #   m0-radio status              which one runs
 #   m0-radio default wifi|bt|off what S45m0radio starts at boot
+#   m0-radio bt-for SECONDS [COMMAND...]
+#                                Bluetooth for a while, then back to Wi-Fi.
+#                                Safe over SSH-on-Wi-Fi: it runs detached,
+#                                COMMAND (e.g. a scan) is stopped after
+#                                SECONDS, its output goes to /var/log/m0-radio-bt.log
+#   (also installed as "radio")
 #
 # Wi-Fi (bflb_wifi, bl808-m0-fh.bin) and Bluetooth (btbflb, bl808-m0-bt.bin)
 # are separate M0 images, so only one runs at a time; loading a driver
@@ -16,6 +23,7 @@
 
 DEFAULTS=/etc/default/m0-radio
 LOG=/var/log/m0-radio.log
+BT_LOG=/var/log/m0-radio-bt.log
 WPA_CONF=/etc/wpa-sae.conf
 GLB_SWRST_CFG2=0x20000548	# bit 1: M0 CPU reset
 
@@ -39,6 +47,20 @@ m0_reset_low() {
 	devmem $GLB_SWRST_CFG2 32 "$(printf 0x%x $((v & ~2)))"
 }
 
+# bluetoothd stays in the foreground: start and stop it through its init
+# script, which backgrounds it with a pid file
+bluetoothd_ctl() {
+	if [ -x /etc/init.d/S40bluetooth ]; then
+		/etc/init.d/S40bluetooth "$1" > /dev/null
+	elif [ "$1" = start ]; then
+		for d in /usr/libexec/bluetooth /usr/lib/bluetooth /usr/sbin; do
+			[ -x $d/bluetoothd ] && { $d/bluetoothd -n > /dev/null 2>&1 & break; }
+		done
+	else
+		killall bluetoothd 2>/dev/null
+	fi
+}
+
 stop_wifi() {
 	loaded bflb_wifi || return 0
 	killall wpa_supplicant hostapd 2>/dev/null
@@ -48,7 +70,7 @@ stop_wifi() {
 
 stop_bt() {
 	loaded btbflb || return 0
-	killall bluetoothd 2>/dev/null
+	bluetoothd_ctl stop
 	rmmod btbflb && log "Bluetooth stopped"
 }
 
@@ -70,10 +92,15 @@ start_bt() {
 	i=0
 	while [ ! -e /sys/class/bluetooth/hci0 ] && [ $i -lt 5 ]; do sleep 1; i=$((i + 1)); done
 	[ -e /sys/class/bluetooth/hci0 ] || { log "no hci0"; return 1; }
-	# bluetoothd (BlueZ) powers hci0 up and owns it from there
-	if command -v bluetoothd >/dev/null && ! pidof bluetoothd >/dev/null; then
-		for d in /usr/libexec/bluetooth /usr/lib/bluetooth /usr/sbin; do
-			[ -x $d/bluetoothd ] && { $d/bluetoothd; break; }
+	# bluetoothd (BlueZ) owns hci0 from here on
+	pidof bluetoothd >/dev/null || bluetoothd_ctl start
+	# BlueZ leaves the adapter off; power it on once bluetoothd has it
+	if command -v bluetoothctl >/dev/null; then
+		i=0
+		until timeout 5 bluetoothctl power on < /dev/null 2>/dev/null | grep -q succeeded; do
+			i=$((i + 1))
+			[ $i -ge 10 ] && { log "could not power hci0 on"; break; }
+			sleep 1
 		done
 	fi
 	log "Bluetooth started"
@@ -98,9 +125,47 @@ switch() {
 	esac
 }
 
+# Bluetooth for $1 seconds, optionally running a command, then Wi-Fi again.
+# Runs detached from the terminal (see bt-for), so losing SSH does not stop it.
+bt_for_detached() {
+	secs=$1; shift
+	trap '' HUP
+	exec >> "$BT_LOG" 2>&1 < /dev/null
+	echo "=== $(date '+%F %T') Bluetooth for ${secs}s${*:+: $*}"
+	if switch bt; then
+		if [ $# -gt 0 ]; then
+			timeout "$secs" "$@"
+			echo "=== command exit status $?"
+		else
+			sleep "$secs"
+		fi
+	fi
+	switch wifi
+	echo "=== $(date '+%F %T') back on $(current)"
+}
+
 case "$1" in
 wifi|bt|off)
 	switch "$1"
+	;;
+toggle)
+	case $(current) in
+	wifi) switch bt ;;
+	*) switch wifi ;;
+	esac
+	;;
+bt-for)
+	shift
+	case "$1" in
+	''|*[!0-9]*) echo "usage: $0 bt-for SECONDS [COMMAND...]" >&2; exit 2 ;;
+	esac
+	echo "m0-radio: Bluetooth for $1 s, then Wi-Fi again (SSH over Wi-Fi drops meanwhile)."
+	echo "m0-radio: output in $BT_LOG"
+	setsid "$0" _bt-for "$@" > /dev/null 2>&1 < /dev/null &
+	;;
+_bt-for)
+	shift
+	bt_for_detached "$@"
 	;;
 status)
 	echo "$(current)"
@@ -114,7 +179,7 @@ default)
 	esac
 	;;
 *)
-	echo "usage: $0 wifi|bt|off|status|default [wifi|bt|off]" >&2
+	echo "usage: $0 wifi|bt|off|toggle|status|default [wifi|bt|off]|bt-for SECONDS [COMMAND...]" >&2
 	exit 2
 	;;
 esac
