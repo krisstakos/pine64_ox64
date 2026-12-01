@@ -8,7 +8,7 @@
 # install:
 #  1. adds packages to scripts/buildroot-pkg.config and kernel options to
 #     scripts/kernel-pkg.config (the next SD image has them as well)
-#  2. with kernel options: rebuilds the $KTREE kernel + modules
+#  2. with kernel options or --kernel: rebuilds the $KTREE kernel + modules
 #  3. rebuilds the image (buildroot builds only what is new)
 #  4. takes the files of the packages and of everything they depend on
 #     from out/images/rootfs.tar (plus /lib/modules after a kernel
@@ -18,6 +18,7 @@
 #     are added; depmod runs after new modules.
 #  5. if the kernel image itself changed (System.map differs), modules may
 #     not load into the running kernel: --kernel also installs Image + DTB
+#     (also for kernel source changes alone: ./ox64 pkg install --kernel)
 #     to /boot (takes effect after a reboot).
 #  -n: build and show what would be sent, send nothing.
 #
@@ -68,7 +69,7 @@ krel=$(board uname -r) || die "board $HOST not reachable over ssh"
 "$TOP/ox64" run /work/scripts/pkg-build.sh prepare "${pkgs[@]}" "${kopts[@]}"
 
 kchanged=0
-if [ ${#kopts[@]} -gt 0 ]; then
+if [ ${#kopts[@]} -gt 0 ] || [ $kernel_inst = 1 ]; then
 	before=$(md5sum < "$KOUT/System.map")
 	"$TOP/ox64" kernel build > "$WORK/kernel-build.log" 2>&1 \
 		|| { tail -20 "$WORK/kernel-build.log"; die "kernel build failed (out/pkg/kernel-build.log)"; }
@@ -86,7 +87,7 @@ grep -a '^>> .* changed: rebuilding' "$WORK/buildroot.log" || true
 if [ ${#pkgs[@]} -gt 0 ]; then
 	"$TOP/ox64" run /work/scripts/pkg-build.sh paths /work/out/pkg/paths "${pkgs[@]}"
 fi
-[ ${#kopts[@]} -eq 0 ] || echo "./lib/modules/$krel/" >> "$WORK/paths"
+[ ${#kopts[@]} -eq 0 ] && [ $kernel_inst = 0 ] || echo "./lib/modules/$krel/" >> "$WORK/paths"
 
 # What the board needs: compare the rootfs.tar entries with the board's files
 python3 - "$TOP/out/images/rootfs.tar" "$WORK" <<'EOF'
