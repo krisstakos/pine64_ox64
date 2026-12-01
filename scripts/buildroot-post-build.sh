@@ -7,6 +7,7 @@
 # - the kernel modules of our kernel (out/kernel${KTREE#linux}, the
 #   `./ox64 kernel build` output) instead of buildroot's 6.5 kernel's;
 #   buildroot-post-image.sh puts its Image and DTB on the boot partition
+# - board test scripts (scripts/board) in /root/tests
 # - local/rootfs-overlay (not in git): per-board files such as Wi-Fi
 #   credentials (/etc/wpa-sae.conf) or the root password (/etc/shadow)
 set -e
@@ -23,6 +24,12 @@ bt=/work/out/bt-fw/bl808-m0-bt.bin
 if [ -f "$bt" ]; then install -m 644 "$bt" "$FW/"; else echo "!! $bt missing: run scripts/bt-fw.sh for Bluetooth"; fi
 t=/work/firmware/bt-shm/hci-test.py
 [ -f "$t" ] && install -m 755 "$t" "$TARGET/usr/bin/hci-test" || true
+
+# board test scripts, referenced by /root/README.md
+mkdir -p "$TARGET/root/tests"
+for t in /work/scripts/board/*.py /work/scripts/board/*.sh; do
+	[ -f "$t" ] && install -m 755 "$t" "$TARGET/root/tests/"
+done
 
 K=/work/out/kernel${KTREE#linux}
 if [ -d "$K/modules/lib/modules" ]; then
