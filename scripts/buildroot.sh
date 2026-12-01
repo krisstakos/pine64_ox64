@@ -72,13 +72,30 @@ case "${1:-build}" in
     fi
     # Our package additions (scripts/buildroot-ox64.config), re-applied
     # whenever the fragment changes. Buildroot then builds only what's new.
-    frag=/work/scripts/buildroot-ox64.config
-    sum=$(md5sum "$frag" | cut -d' ' -f1)
+    # scripts/buildroot-pkg.config holds the packages `./ox64 pkg install` added.
+    frags=(/work/scripts/buildroot-ox64.config)
+    [ -f /work/scripts/buildroot-pkg.config ] && frags+=(/work/scripts/buildroot-pkg.config)
+    sum=$(cat "${frags[@]}" | md5sum | cut -d' ' -f1)
     if [ "$(cat "$OUT/.ox64_fragment" 2>/dev/null)" != "$sum" ]; then
-        cat "$frag" >> "$OUT/.config"
+        cp "$OUT/.config" "$OUT/.config.pre-fragment"
+        cat "${frags[@]}" >> "$OUT/.config"
         brmake olddefconfig
-        for opt in $(grep -oE '^BR2_[A-Z0-9_]+=y' "$frag" | cut -d= -f1); do
-            grep -q "^$opt=y" "$OUT/.config" || { echo "!! $opt from buildroot-ox64.config was dropped by kconfig"; exit 1; }
+        for opt in $(grep -ohE '^BR2_[A-Z0-9_]+=y' "${frags[@]}" | cut -d= -f1); do
+            grep -q "^$opt=y" "$OUT/.config" || { echo "!! $opt from ${frags[*]##*/} was dropped by kconfig"; exit 1; }
+        done
+        # Buildroot does not rebuild a package whose options changed (a new
+        # package can select options of one already built, e.g. util-linux
+        # libraries): dirclean the packages that define a changed option.
+        for opt in $(diff <(grep -E '^(# )?BR2_PACKAGE_' "$OUT/.config.pre-fragment" | sort) \
+                          <(grep -E '^(# )?BR2_PACKAGE_' "$OUT/.config" | sort) \
+                     | grep -oE '^[<>] (# )?BR2_PACKAGE_[A-Z0-9_]+' | grep -oE 'BR2_PACKAGE_[A-Z0-9_]+' | sort -u); do
+            cfg=$(grep -rlE "^\s*config $opt\s*$" --include='Config.in*' "$BR/package" "$EXT/package" 2>/dev/null | head -1) || true
+            [ -n "$cfg" ] || continue
+            pkg=$(basename "$(dirname "$cfg")")
+            if [ "$opt" != "BR2_PACKAGE_$(tr 'a-z-.' 'A-Z__' <<<"$pkg")" ] && ls -d "$OUT/build/$pkg-"* >/dev/null 2>&1; then
+                echo ">> $opt changed: rebuilding $pkg"
+                brmake "$pkg-dirclean"
+            fi
         done
         echo "$sum" > "$OUT/.ox64_fragment"
     fi
