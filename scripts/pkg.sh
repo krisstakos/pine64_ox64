@@ -115,7 +115,7 @@ echo ">> $(wc -l < "$WORK/manifest") rootfs entries belong to these packages, as
 board 'while read -r k v p; do
 	case "$p" in /etc/*) [ -e "$p" ] || [ -L "$p" ] && continue ;; esac
 	if [ "$k" = F ]; then
-		[ ! -L "$p" ] && [ "$(md5sum < "$p" 2>/dev/null)" = "$v  -" ] && continue
+		[ -f "$p" ] && [ ! -L "$p" ] && [ "$(md5sum < "$p")" = "$v  -" ] && continue
 	else
 		[ "$(readlink "$p" 2>/dev/null)" = "$v" ] && continue
 	fi
