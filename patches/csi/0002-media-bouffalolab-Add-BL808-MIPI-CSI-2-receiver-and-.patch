@@ -1,0 +1,1803 @@
+From 57827cbfd4f569eaa2bb31fda877d23fed2ded17 Mon Sep 17 00:00:00 2001
+From: ox64-dev <ox64-dev@example.invalid>
+Date: Tue, 01 Dec 2026 07:53:15 +0000
+Subject: [PATCH 2/4] media: bouffalolab: Add BL808 MIPI CSI-2 receiver and
+ capture driver
+
+Add a driver for the camera input of the BL808: the CSI-2 receiver with
+its D-PHY as a subdev, and a capture video node fed by DVP2AXI writers 2
+and 3. The sensor is found through the fwnode graph. The driver is
+media-controller centric:
+
+  sensor -> bl808-csi (subdev) -> bl808-capture (video node)
+
+The receiver unpacks virtual channel 0. TSRC0, in its sensor mode,
+moves the stream into the DSP2 clock domain. YUYV8_1X16 goes through
+scaler B in bypass and is stored as YUYV, or as NV12 using two writers.
+8-, 10- and 12-bit Bayer goes straight from DSP2_INPUT to a writer, 8 or
+16 bits per pixel.
+
+The D-PHY timings follow the vendor formula and use the sensor link
+frequency. The MIPI PLL uses the vendor's fixed settings for each lane
+count, because the vendor gives no formula.
+
+TSRC0 can generate a counter or a fixed value. The receiver's
+V4L2_CID_TEST_PATTERN control selects it instead of the sensor, so the
+capture side works without a camera.
+
+Each writer stores into a ring of one frame. Its frame FIFO reports
+where each completed frame went. After each frame the driver points the
+writers at the next queued buffer. If no buffer is queued, it drops the
+frame and keeps the current buffer. Stopping follows the OSD order to
+avoid bus lock-ups: disable the writers, let the source run for two
+frames, stop it, then wait for the writers to go idle and reset them.
+
+TSRC0 and the crossbar are shared with the OSD. They are mapped without
+claiming them, and a stream refuses to start while TSRC0 runs.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/media/platform/bouffalolab/Kconfig    |   20 +
+ drivers/media/platform/bouffalolab/Makefile   |    1 +
+ .../media/platform/bouffalolab/bl808-csi.c    | 1712 +++++++++++++++++
+ 3 files changed, 1733 insertions(+)
+ create mode 100644 drivers/media/platform/bouffalolab/bl808-csi.c
+
+diff --git a/drivers/media/platform/bouffalolab/Kconfig b/drivers/media/platform/bouffalolab/Kconfig
+index e4ab1845a002..d5530ce80f09 100644
+--- a/drivers/media/platform/bouffalolab/Kconfig
++++ b/drivers/media/platform/bouffalolab/Kconfig
+@@ -85,3 +85,23 @@ config VIDEO_BL808_OSD
+ 
+ 	  To compile this driver as a module, choose M here: the module
+ 	  will be called bl808-osd.
++
++config VIDEO_BL808_CSI
++	tristate "Bouffalo Lab BL808 MIPI CSI-2 receiver and capture driver"
++	depends on V4L_PLATFORM_DRIVERS
++	depends on VIDEO_DEV
++	depends on ARCH_BOUFFALOLAB || COMPILE_TEST
++	depends on COMMON_CLK && OF && PM
++	select MEDIA_CONTROLLER
++	select MFD_SYSCON
++	select VIDEO_V4L2_SUBDEV_API
++	select V4L2_FWNODE
++	select VIDEOBUF2_DMA_CONTIG
++	help
++	  Support for the MIPI CSI-2 camera input of the Bouffalo Lab BL808:
++	  the one- or two-lane CSI-2 receiver and D-PHY, and the DVP2AXI
++	  writers that store YUV 4:2:2, NV12 and Bayer RAW frames in
++	  memory. The on-chip test source can stand in for a sensor.
++
++	  To compile this driver as a module, choose M here: the module
++	  will be called bl808-csi.
+diff --git a/drivers/media/platform/bouffalolab/Makefile b/drivers/media/platform/bouffalolab/Makefile
+index 24dcc88aff3d..9a24755519f1 100644
+--- a/drivers/media/platform/bouffalolab/Makefile
++++ b/drivers/media/platform/bouffalolab/Makefile
+@@ -4,3 +4,4 @@ obj-$(CONFIG_VIDEO_BL808_JPEG_ENC) += bl808-jpeg-enc.o
+ obj-$(CONFIG_VIDEO_BL808_JPEG_DEC) += bl808-jpeg-dec.o
+ obj-$(CONFIG_VIDEO_BL808_H264_ENC) += bl808-h264-enc.o
+ obj-$(CONFIG_VIDEO_BL808_OSD) += bl808-osd.o
++obj-$(CONFIG_VIDEO_BL808_CSI) += bl808-csi.o
+diff --git a/drivers/media/platform/bouffalolab/bl808-csi.c b/drivers/media/platform/bouffalolab/bl808-csi.c
+new file mode 100644
+index 000000000000..d349f381679a
+--- /dev/null
++++ b/drivers/media/platform/bouffalolab/bl808-csi.c
+@@ -0,0 +1,1712 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Bouffalo Lab BL808 MIPI CSI-2 receiver and capture
++ *
++ * The BL808 camera pipeline (DSP2) takes a MIPI CSI-2 sensor on one or two
++ * data lanes:
++ *
++ *   sensor -> CSI-2 RX + D-PHY -> TSRC0 -> DSP2 crossbar -> DVP2AXI writer
++ *
++ * The CSI-2 receiver unpacks the long packets of virtual channel 0 into a
++ * pixel stream. TSRC0, in its sensor mode, moves that stream from the
++ * sensor clock to the DSP2 clock through a FIFO and drives DSP2_INPUT.
++ * The DSP2 crossbar routes it to DVP2AXI writers 2 and 3, which store
++ * frames in memory:
++ *
++ *   - YUV 4:2:2 goes through scaler B in bypass. Writer 2 stores the
++ *     16-bit {chroma, luma} bus as YUYV, or the luma byte and writer 3 the
++ *     chroma byte of every other line for NV12.
++ *   - Bayer RAW goes straight from DSP2_INPUT to writer 2, 8 or 16 bits
++ *     per pixel.
++ *
++ * TSRC0 can also generate a counter or a fixed value itself; the
++ * V4L2_CID_TEST_PATTERN control of the receiver subdev selects that
++ * instead of the sensor, so the capture side works without a camera.
++ *
++ * TSRC0 and the DSP2 crossbar are shared with the OSD memory-to-memory
++ * driver, which uses writers 0 and 1: only one of the two can stream at a
++ * time. A stream refuses to start while TSRC0 is running.
++ *
++ * Writers store into a ring of one frame: each frame starts at the
++ * programmed address, and the frame FIFO reports where each completed
++ * frame was stored. After each frame the next buffer is programmed; if
++ * there is none the frame is dropped and the current buffer is kept.
++ */
++
++#include <linux/bitfield.h>
++#include <linux/clk.h>
++#include <linux/delay.h>
++#include <linux/dma-mapping.h>
++#include <linux/interrupt.h>
++#include <linux/io.h>
++#include <linux/iopoll.h>
++#include <linux/mfd/syscon.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/pm_runtime.h>
++#include <linux/regmap.h>
++#include <linux/spinlock.h>
++
++#include <media/mipi-csi2.h>
++#include <media/v4l2-async.h>
++#include <media/v4l2-common.h>
++#include <media/v4l2-ctrls.h>
++#include <media/v4l2-device.h>
++#include <media/v4l2-event.h>
++#include <media/v4l2-fwnode.h>
++#include <media/v4l2-ioctl.h>
++#include <media/v4l2-mc.h>
++#include <media/v4l2-subdev.h>
++#include <media/videobuf2-dma-contig.h>
++
++#define CAM_NAME			"bl808-csi"
++
++/* CSI-2 receiver */
++#define CSI_CONFIG			0x00
++#define  CSI_EN				BIT(0)
++#define  CSI_LANES_2			BIT(1)
++#define  CSI_LANE_INV			BIT(3)
++#define  CSI_DATA_BIT_INV		BIT(4)
++#define  CSI_SYNC_SP_EN			BIT(5)
++#define  CSI_UNPACK_EN			BIT(6)
++#define  CSI_VC_DVP0			GENMASK(13, 12)
++#define  CSI_VC_DVP1			GENMASK(15, 14)
++#define CSI_INT_STATUS			0x10
++#define CSI_INT_MASK			0x14
++#define CSI_INT_CLEAR			0x18
++#define CSI_INT_ENABLE			0x1c
++#define  CSI_INT_GENERIC		BIT(0)
++#define  CSI_INT_LANE_MERGE		BIT(1)
++#define  CSI_INT_ECC			BIT(2)
++#define  CSI_INT_CRC			BIT(3)
++#define  CSI_INT_SOT			BIT(4)
++#define  CSI_INT_SOT_SYNC		BIT(5)
++#define  CSI_INT_ALL			GENMASK(5, 0)
++#define  CSI_INT_ERRORS			GENMASK(5, 1)
++#define CSI_DPHY0			0x80
++#define  DPHY_DL0_EN			BIT(0)
++#define  DPHY_DL1_EN			BIT(1)
++#define  DPHY_CL_EN			BIT(2)
++#define  DPHY_STOPSTATE			GENMASK(6, 4)
++#define  DPHY_DL0_FORCERX		BIT(12)
++#define  DPHY_DL1_FORCERX		BIT(13)
++#define  DPHY_CL_HS			BIT(14)
++#define  DPHY_RESET_N			BIT(31)
++#define CSI_DPHY1			0x84
++#define  DPHY_CK_SETTLE			GENMASK(7, 0)
++#define  DPHY_CK_TERM_EN		GENMASK(15, 8)
++#define  DPHY_HS_SETTLE			GENMASK(23, 16)
++#define  DPHY_HS_TERM_EN		GENMASK(31, 24)
++#define CSI_DPHY2			0x88
++#define  DPHY_ANA_TERM_EN		GENMASK(14, 10)
++
++/* GLB: CSI analog supply and MIPI PLL */
++#define GLB_LDO15CIS			0x6c8
++#define  LDO15CIS_VOUT_SEL		GENMASK(23, 20)
++#define  LDO15CIS_1V2			4
++#define GLB_MIPI_PLL_CFG0		0x790
++#define  MIPIPLL_FBDV_RSTB		BIT(2)
++#define  MIPIPLL_PU_SFREG		BIT(9)
++#define  MIPIPLL_PU			BIT(10)
++#define GLB_MIPI_PLL_CFG5		0x7a4
++#define  MIPIPLL_POSTDIV_SEL		GENMASK(9, 7)
++#define GLB_MIPI_PLL_CFG6		0x7a8
++#define  MIPIPLL_SDMIN			GENMASK(18, 0)
++
++/* MM_GLB */
++#define MM_GLB_SW_RESET			0x48
++#define  MM_GLB_RESET_TSRC		BIT(2)
++#define  MM_GLB_RESET_DVP(n)		BIT(5 + (n))
++
++/* DSP2_MISC */
++#define MISC_PIX_DATA_CTRL		0x04
++#define  MISC_PIX_DATA_MASK		GENMASK(11, 0)
++#define  MISC_TSRC_SRC_CSI		BIT(31)
++#define MISC_CAM_SRC(n)			((n) < 4 ? 0x08 : 0x14)
++#define  MISC_CAM_SRC_MASK(n)		(GENMASK(5, 0) << ((n) & 3) * 8)
++#define  MISC_CAM_SRC_DSP2_INPUT	0
++#define  MISC_CAM_SRC_SCALER(n)		(17 + (n))
++#define MISC_SCALER_IN(n)		(0x40 + (n) * 8)
++#define  MISC_SCALER_W			GENMASK(10, 0)
++#define  MISC_SCALER_H			GENMASK(26, 16)
++#define  MISC_SCALER_BYPASS		BIT(28)
++#define  MISC_SCALER_SRC		GENMASK(31, 29)
++#define  MISC_SCALER_SRC_DSP2_INPUT	1
++#define MISC_SCALER_OUT(n)		(0x44 + (n) * 8)
++#define CAM_SCALER			1	/* scaler B; the OSD uses A */
++
++/* TSRC0 */
++#define TSRC_CONFIG			0x00
++#define  TSRC_EN			BIT(0)
++#define  TSRC_AXI_EN			BIT(1)
++#define  TSRC_SNSR_EN			BIT(3)
++#define  TSRC_DATA_MODE			GENMASK(18, 16)
++#define  TSRC_B1_SEL			GENMASK(23, 22)
++#define  TSRC_B2_SEL			GENMASK(25, 24)
++#define TSRC_H				0x04
++#define TSRC_V				0x08
++#define  TSRC_TOTAL			GENMASK(11, 0)
++#define  TSRC_BLANK			GENMASK(27, 16)
++#define TSRC_DATA_RANGE			0x10
++#define  TSRC_DATA_MIN			GENMASK(15, 0)
++#define  TSRC_DATA_MAX			GENMASK(31, 16)
++#define TSRC_DATA_STEP			0x14
++#define TSRC_SNSR_FIFO_TH		0x38
++#define  TSRC_FIFO_TH			GENMASK(10, 0)
++#define TSRC_HBLANK			256
++#define TSRC_VBLANK			32
++
++/* DVP2AXI writers, local index 0 = writer 2 */
++#define CAM_FIRST_WRITER		2
++#define DVP(n)				((n) * 0x100)
++#define DVP_CFG				0x00
++#define  DVP_EN				BIT(0)
++#define  DVP_SW_MODE			BIT(1)
++#define  DVP_FRAME_POL			BIT(2)
++#define  DVP_LINE_POL			BIT(3)
++#define  DVP_XLEN			GENMASK(6, 4)
++#define  DVP_XLEN_INCR16		3
++#define  DVP_DATA_MODE			GENMASK(18, 16)
++#define  DVP_DATA_16BIT			0
++#define  DVP_DATA_8BIT			4
++#define  DVP_BSEL_HIGH			BIT(19)
++#define  DVP_VSUB_EN			BIT(22)
++#define  DVP_WAIT_CNT			GENMASK(31, 24)
++#define DVP_ADDR			0x04
++#define DVP_MEM_BCNT			0x08
++#define DVP_STATUS			0x0c
++#define  DVP_FRAME_CNT_TRGR		GENMASK(4, 0)
++#define  DVP_INT_NORMAL_EN		BIT(8)
++#define  DVP_INT_MEM_EN			BIT(9)
++#define  DVP_INT_FRAME_EN		BIT(10)
++#define  DVP_INT_FIFO_EN		BIT(11)
++#define  DVP_STS_NORMAL			BIT(12)
++#define  DVP_STS_MEM			BIT(13)
++#define  DVP_STS_FRAME			BIT(14)
++#define  DVP_STS_FIFO			BIT(15)
++#define  DVP_FRAME_VALID		GENMASK(20, 16)
++#define  DVP_AXI_IDLE			BIT(28)
++#define  DVP_IDLE			BIT(29)
++#define DVP_FRAME_BYTES			0x10
++#define DVP_CTRL			0x14
++#define  DVP_POP			BIT(0)
++#define  DVP_INT_CLR_ALL		GENMASK(9, 4)
++#define DVP_VCROP			0x34
++#define  DVP_CROP_END			GENMASK(15, 0)
++#define  DVP_CROP_START			GENMASK(31, 16)
++#define DVP_FRAME_ADDR0			0x40
++
++#define CAM_DMA_ALIGN			128	/* INCR16 burst of 8 bytes */
++#define CAM_MAX_POPS			8
++#define CAM_DSP2_KHZ			80000	/* DSP2 clock set up at boot */
++#define CAM_PIX_KHZ			66000	/* vendor CSI pixel clock */
++#define CAM_ESC_MHZ			24
++
++#define CAM_MIN_W			64
++#define CAM_MAX_W			1920
++#define CAM_STEP_W			32
++#define CAM_MIN_H			32
++#define CAM_MAX_H			1440
++#define CAM_STEP_H			8
++#define CAM_DEF_W			640
++#define CAM_DEF_H			480
++
++enum {
++	CSI_PAD_SINK,
++	CSI_PAD_SOURCE,
++	CSI_NUM_PADS,
++};
++
++enum {
++	CAM_PATTERN_OFF,
++	CAM_PATTERN_COUNTER,
++	CAM_PATTERN_FIXED,
++};
++
++static const char * const cam_pattern_menu[] = {
++	"Disabled",
++	"Counter",
++	"Fixed 0x5a3c",
++};
++
++struct cam_format {
++	u32 code;		/* on the CSI-2 bus */
++	u32 fourcc;		/* in memory */
++	u8 bpp;			/* bits per pixel on the bus */
++	u8 cpp;			/* bytes per pixel of the first plane */
++	bool yuv;		/* through scaler B, else straight */
++	bool nv12;		/* two writers */
++};
++
++static const struct cam_format cam_formats[] = {
++	{ MEDIA_BUS_FMT_YUYV8_1X16, V4L2_PIX_FMT_YUYV, 16, 2, true, false },
++	{ MEDIA_BUS_FMT_YUYV8_1X16, V4L2_PIX_FMT_NV12, 16, 1, true, true },
++	{ MEDIA_BUS_FMT_SBGGR8_1X8, V4L2_PIX_FMT_SBGGR8, 8, 1 },
++	{ MEDIA_BUS_FMT_SGBRG8_1X8, V4L2_PIX_FMT_SGBRG8, 8, 1 },
++	{ MEDIA_BUS_FMT_SGRBG8_1X8, V4L2_PIX_FMT_SGRBG8, 8, 1 },
++	{ MEDIA_BUS_FMT_SRGGB8_1X8, V4L2_PIX_FMT_SRGGB8, 8, 1 },
++	{ MEDIA_BUS_FMT_SBGGR10_1X10, V4L2_PIX_FMT_SBGGR10, 10, 2 },
++	{ MEDIA_BUS_FMT_SGBRG10_1X10, V4L2_PIX_FMT_SGBRG10, 10, 2 },
++	{ MEDIA_BUS_FMT_SGRBG10_1X10, V4L2_PIX_FMT_SGRBG10, 10, 2 },
++	{ MEDIA_BUS_FMT_SRGGB10_1X10, V4L2_PIX_FMT_SRGGB10, 10, 2 },
++	{ MEDIA_BUS_FMT_SBGGR12_1X12, V4L2_PIX_FMT_SBGGR12, 12, 2 },
++	{ MEDIA_BUS_FMT_SGBRG12_1X12, V4L2_PIX_FMT_SGBRG12, 12, 2 },
++	{ MEDIA_BUS_FMT_SGRBG12_1X12, V4L2_PIX_FMT_SGRBG12, 12, 2 },
++	{ MEDIA_BUS_FMT_SRGGB12_1X12, V4L2_PIX_FMT_SRGGB12, 12, 2 },
++};
++
++struct cam_buffer {
++	struct vb2_v4l2_buffer vb;
++	struct list_head list;
++	dma_addr_t addr;
++};
++
++struct cam_dev {
++	struct device *dev;
++	void __iomem *csi;
++	void __iomem *dvp;
++	void __iomem *tsrc;	/* shared with the OSD */
++	void __iomem *misc;	/* shared with the OSD */
++	struct regmap *glb;
++	struct regmap *mm_glb;
++	struct clk *clk;
++
++	struct media_device mdev;
++	struct v4l2_device v4l2_dev;
++
++	/* CSI-2 receiver subdev */
++	struct v4l2_subdev sd;
++	struct media_pad pads[CSI_NUM_PADS];
++	struct v4l2_ctrl_handler ctrls;
++	struct v4l2_ctrl *pattern;
++	struct v4l2_async_notifier notifier;
++	struct v4l2_subdev *sensor;
++	unsigned int sensor_pad;
++	unsigned int lanes;
++	bool lane_inv;
++	bool sensor_streaming;
++
++	/* Capture video node */
++	struct video_device vdev;
++	struct media_pad vdev_pad;
++	struct vb2_queue queue;
++	struct mutex lock;		/* video node and queue */
++	struct v4l2_pix_format pix;
++	const struct cam_format *fmt;
++
++	spinlock_t irqlock;		/* everything below */
++	struct list_head queued;	/* waiting for the writers */
++	struct list_head hw;		/* programmed, oldest first */
++	struct cam_buffer *cur;		/* where the writers store now */
++	u32 sequence;
++	u32 frame_us;
++	ktime_t last_frame;
++	bool streaming;
++
++	unsigned long csi_errors;
++	unsigned long dropped;
++	unsigned long stray;
++};
++
++static inline struct cam_dev *sd_to_cam(struct v4l2_subdev *sd)
++{
++	return container_of(sd, struct cam_dev, sd);
++}
++
++static inline struct cam_buffer *to_cam_buffer(struct vb2_v4l2_buffer *vb)
++{
++	return container_of(vb, struct cam_buffer, vb);
++}
++
++static const struct cam_format *cam_find_code(u32 code)
++{
++	unsigned int i;
++
++	for (i = 0; i < ARRAY_SIZE(cam_formats); i++)
++		if (cam_formats[i].code == code)
++			return &cam_formats[i];
++
++	return NULL;
++}
++
++static const struct cam_format *cam_find_fourcc(u32 fourcc)
++{
++	unsigned int i;
++
++	for (i = 0; i < ARRAY_SIZE(cam_formats); i++)
++		if (cam_formats[i].fourcc == fourcc)
++			return &cam_formats[i];
++
++	return NULL;
++}
++
++static void cam_misc_update(struct cam_dev *cam, u32 reg, u32 mask, u32 val)
++{
++	u32 v = readl(cam->misc + reg);
++
++	writel((v & ~mask) | (val & mask), cam->misc + reg);
++}
++
++/* Hardware: writers */
++
++static u32 cam_plane_bytes(const struct cam_dev *cam)
++{
++	return cam->pix.bytesperline * cam->pix.height;
++}
++
++static void cam_writer_setup(struct cam_dev *cam, unsigned int n, u32 bytes,
++			     u32 mode, u32 ints)
++{
++	void __iomem *d = cam->dvp + DVP(n);
++	u32 st;
++
++	writel(0, d + DVP_CFG);
++	writel(DVP_SW_MODE | DVP_FRAME_POL | DVP_LINE_POL |
++	       FIELD_PREP(DVP_XLEN, DVP_XLEN_INCR16) |
++	       FIELD_PREP(DVP_WAIT_CNT, 0x40) | mode, d + DVP_CFG);
++	st = readl(d + DVP_STATUS) &
++	     ~(DVP_FRAME_CNT_TRGR | DVP_INT_NORMAL_EN | DVP_INT_MEM_EN |
++	       DVP_INT_FRAME_EN | DVP_INT_FIFO_EN);
++	writel(st | FIELD_PREP(DVP_FRAME_CNT_TRGR, 1) | ints, d + DVP_STATUS);
++	/* A ring of exactly one frame: every frame starts at DVP_ADDR */
++	writel(bytes / CAM_DMA_ALIGN, d + DVP_MEM_BCNT);
++	writel(bytes, d + DVP_FRAME_BYTES);
++	writel(FIELD_PREP(DVP_CROP_START, 0) |
++	       FIELD_PREP(DVP_CROP_END, cam->pix.height), d + DVP_VCROP);
++	writel(DVP_INT_CLR_ALL, d + DVP_CTRL);
++}
++
++static unsigned int cam_num_writers(const struct cam_dev *cam)
++{
++	return cam->fmt->nv12 ? 2 : 1;
++}
++
++/* Point the writers at a buffer; frames that start from now on land there */
++static void cam_writer_set_buffer(struct cam_dev *cam, struct cam_buffer *buf)
++{
++	writel(buf->addr, cam->dvp + DVP(0) + DVP_ADDR);
++	if (cam->fmt->nv12)
++		writel(buf->addr + cam_plane_bytes(cam),
++		       cam->dvp + DVP(1) + DVP_ADDR);
++}
++
++static void cam_writers_enable(struct cam_dev *cam)
++{
++	unsigned int n;
++
++	for (n = 0; n < cam_num_writers(cam); n++)
++		writel(readl(cam->dvp + DVP(n) + DVP_CFG) | DVP_EN,
++		       cam->dvp + DVP(n) + DVP_CFG);
++}
++
++/*
++ * Clear only the enable bit: rewriting the whole configuration while a
++ * burst is in flight can lock up the bus.
++ */
++static void cam_writers_disable(struct cam_dev *cam)
++{
++	unsigned int n;
++
++	for (n = 0; n < 2; n++)
++		writel(readl(cam->dvp + DVP(n) + DVP_CFG) & ~DVP_EN,
++		       cam->dvp + DVP(n) + DVP_CFG);
++}
++
++/* Once a writer is idle, drop its frames and reset it */
++static void cam_writer_stop(struct cam_dev *cam, unsigned int n)
++{
++	void __iomem *d = cam->dvp + DVP(n);
++	unsigned int i;
++	u32 st;
++
++	if (readl_poll_timeout(d + DVP_STATUS, st,
++			       (st & (DVP_AXI_IDLE | DVP_IDLE)) ==
++			       (DVP_AXI_IDLE | DVP_IDLE), 100, 20000))
++		dev_warn(cam->dev, "writer %u not idle (status %#x)\n",
++			 n + CAM_FIRST_WRITER, st);
++
++	writel(readl(d + DVP_STATUS) &
++	       ~(DVP_INT_NORMAL_EN | DVP_INT_MEM_EN | DVP_INT_FRAME_EN |
++		 DVP_INT_FIFO_EN), d + DVP_STATUS);
++	writel(DVP_INT_CLR_ALL, d + DVP_CTRL);
++	/* Never spin on this: a stuck count would hang the system */
++	for (i = 0; i < CAM_MAX_POPS; i++) {
++		if (!(readl(d + DVP_STATUS) & DVP_FRAME_VALID))
++			break;
++		writel(DVP_POP, d + DVP_CTRL);
++	}
++
++	regmap_set_bits(cam->mm_glb, MM_GLB_SW_RESET,
++			MM_GLB_RESET_DVP(n + CAM_FIRST_WRITER));
++	udelay(1);
++	regmap_clear_bits(cam->mm_glb, MM_GLB_SW_RESET,
++			  MM_GLB_RESET_DVP(n + CAM_FIRST_WRITER));
++}
++
++/* Hardware: crossbar */
++
++static void cam_route(struct cam_dev *cam)
++{
++	unsigned int n, w;
++	u32 src;
++
++	if (cam->fmt->yuv) {
++		writel(FIELD_PREP(MISC_SCALER_W, cam->pix.width) |
++		       FIELD_PREP(MISC_SCALER_H, cam->pix.height) |
++		       MISC_SCALER_BYPASS |
++		       FIELD_PREP(MISC_SCALER_SRC, MISC_SCALER_SRC_DSP2_INPUT),
++		       cam->misc + MISC_SCALER_IN(CAM_SCALER));
++		writel(FIELD_PREP(MISC_SCALER_W, cam->pix.width) |
++		       FIELD_PREP(MISC_SCALER_H, cam->pix.height),
++		       cam->misc + MISC_SCALER_OUT(CAM_SCALER));
++		src = MISC_CAM_SRC_SCALER(CAM_SCALER);
++	} else {
++		cam_misc_update(cam, MISC_PIX_DATA_CTRL, MISC_PIX_DATA_MASK,
++				MISC_PIX_DATA_MASK);
++		src = MISC_CAM_SRC_DSP2_INPUT;
++	}
++
++	for (n = 0; n < cam_num_writers(cam); n++) {
++		w = n + CAM_FIRST_WRITER;
++		cam_misc_update(cam, MISC_CAM_SRC(w), MISC_CAM_SRC_MASK(w),
++				src << (w & 3) * 8);
++	}
++}
++
++/* Hardware: TSRC0 */
++
++static void cam_tsrc_reset(struct cam_dev *cam)
++{
++	regmap_set_bits(cam->mm_glb, MM_GLB_SW_RESET, MM_GLB_RESET_TSRC);
++	udelay(1);
++	regmap_clear_bits(cam->mm_glb, MM_GLB_SW_RESET, MM_GLB_RESET_TSRC);
++}
++
++static void cam_tsrc_pattern(struct cam_dev *cam, int pattern)
++{
++	u32 w = cam->pix.width, h = cam->pix.height;
++	u32 min = 0, max = 0xffff, step = 1;
++
++	if (pattern == CAM_PATTERN_FIXED) {
++		min = 0x5a3c;
++		max = 0x5a3c;
++		step = 0;
++	}
++
++	cam_tsrc_reset(cam);
++	writel(0, cam->tsrc + TSRC_CONFIG);
++	writel(FIELD_PREP(TSRC_TOTAL, w + TSRC_HBLANK - 1) |
++	       FIELD_PREP(TSRC_BLANK, TSRC_HBLANK - 1), cam->tsrc + TSRC_H);
++	writel(FIELD_PREP(TSRC_TOTAL, h + TSRC_VBLANK - 1) |
++	       FIELD_PREP(TSRC_BLANK, TSRC_VBLANK - 1), cam->tsrc + TSRC_V);
++	writel(FIELD_PREP(TSRC_DATA_MIN, min) | FIELD_PREP(TSRC_DATA_MAX, max),
++	       cam->tsrc + TSRC_DATA_RANGE);
++	writel(step, cam->tsrc + TSRC_DATA_STEP);
++	writel(FIELD_PREP(TSRC_DATA_MODE, 0) | FIELD_PREP(TSRC_B1_SEL, 1) |
++	       FIELD_PREP(TSRC_B2_SEL, 2), cam->tsrc + TSRC_CONFIG);
++}
++
++/*
++ * The FIFO bridges the CSI pixel clock and the faster DSP2 clock; the
++ * vendor starts reading a line once this many pixels are in.
++ */
++static void cam_tsrc_sensor(struct cam_dev *cam)
++{
++	u32 th = (CAM_DSP2_KHZ - CAM_PIX_KHZ) * cam->pix.width /
++		 CAM_DSP2_KHZ + 10;
++
++	cam_tsrc_reset(cam);
++	writel(0, cam->tsrc + TSRC_CONFIG);
++	writel(FIELD_PREP(TSRC_FIFO_TH, th), cam->tsrc + TSRC_SNSR_FIFO_TH);
++	writel(TSRC_SNSR_EN, cam->tsrc + TSRC_CONFIG);
++}
++
++static void cam_tsrc_start(struct cam_dev *cam)
++{
++	writel(readl(cam->tsrc + TSRC_CONFIG) | TSRC_EN,
++	       cam->tsrc + TSRC_CONFIG);
++}
++
++static void cam_tsrc_stop(struct cam_dev *cam)
++{
++	writel(0, cam->tsrc + TSRC_CONFIG);
++}
++
++/* Hardware: CSI-2 receiver and D-PHY */
++
++/*
++ * The vendor powers the MIPI PLL up before receiving, with fixed settings
++ * per lane count and no formula; it appears to clock the CSI side of the
++ * TSRC FIFO (66 MHz for two lanes).
++ */
++static void cam_mipi_pll_on(struct cam_dev *cam)
++{
++	u32 sel = cam->lanes == 2 ? 2 : 1;
++	u32 sdmin = cam->lanes == 2 ? 0x21000 : 0x28ccc;
++
++	regmap_update_bits(cam->glb, GLB_LDO15CIS, LDO15CIS_VOUT_SEL,
++			   FIELD_PREP(LDO15CIS_VOUT_SEL, LDO15CIS_1V2));
++	regmap_update_bits(cam->glb, GLB_MIPI_PLL_CFG5, MIPIPLL_POSTDIV_SEL,
++			   FIELD_PREP(MIPIPLL_POSTDIV_SEL, sel));
++	regmap_update_bits(cam->glb, GLB_MIPI_PLL_CFG6, MIPIPLL_SDMIN,
++			   FIELD_PREP(MIPIPLL_SDMIN, sdmin));
++	regmap_set_bits(cam->glb, GLB_MIPI_PLL_CFG0, MIPIPLL_PU_SFREG);
++	udelay(3);
++	regmap_set_bits(cam->glb, GLB_MIPI_PLL_CFG0, MIPIPLL_PU);
++	udelay(3);
++	regmap_clear_bits(cam->glb, GLB_MIPI_PLL_CFG0, MIPIPLL_FBDV_RSTB);
++	udelay(1);
++	regmap_set_bits(cam->glb, GLB_MIPI_PLL_CFG0, MIPIPLL_FBDV_RSTB);
++	usleep_range(50, 100);
++}
++
++/*
++ * D-PHY timings from the vendor code, in byte-clock and escape-clock
++ * cycles for a lane rate of rate_mbps:
++ *   HS termination enable within 35 ns + 4 UI,
++ *   HS settle within 145 ns + 10 UI (counted from termination enable),
++ *   clock lane settle within 300 ns.
++ */
++static void cam_dphy_timing(struct cam_dev *cam, u32 rate_mbps)
++{
++	u64 td_term_max = 35000 + 4000000ULL / rate_mbps;	/* ps */
++	u64 ths_max = 145000 + 10000000ULL / rate_mbps;		/* ps */
++	u32 td_term, ths, tclk_term, tclk_settle;
++	u64 v;
++
++	v = div_u64(td_term_max * rate_mbps, 2000000);
++	td_term = v ? v - 1 : 0;
++	v = div_u64((ths_max - div_u64(td_term * 2000000ULL, rate_mbps)) *
++		    rate_mbps, 2000000);
++	ths = v ? v - 1 : 0;
++	tclk_term = CAM_ESC_MHZ * 38 / 1000;
++	tclk_settle = (300 - tclk_term * 1000 / CAM_ESC_MHZ) * CAM_ESC_MHZ /
++		      1000 - 1;
++
++	writel(FIELD_PREP(DPHY_HS_TERM_EN, td_term) |
++	       FIELD_PREP(DPHY_HS_SETTLE, ths) |
++	       FIELD_PREP(DPHY_CK_TERM_EN, tclk_term) |
++	       FIELD_PREP(DPHY_CK_SETTLE, tclk_settle), cam->csi + CSI_DPHY1);
++	writel((readl(cam->csi + CSI_DPHY2) & ~DPHY_ANA_TERM_EN) |
++	       FIELD_PREP(DPHY_ANA_TERM_EN, 8), cam->csi + CSI_DPHY2);
++
++	dev_dbg(cam->dev, "%u Mbps/lane: hs term %u settle %u, clk term %u settle %u\n",
++		rate_mbps, td_term, ths, tclk_term, tclk_settle);
++}
++
++static void cam_csi_start(struct cam_dev *cam, u32 rate_mbps)
++{
++	u32 cfg, phy;
++
++	cam_mipi_pll_on(cam);
++	cam_misc_update(cam, MISC_PIX_DATA_CTRL, MISC_TSRC_SRC_CSI,
++			MISC_TSRC_SRC_CSI);
++
++	writel(0, cam->csi + CSI_CONFIG);
++	writel(0, cam->csi + CSI_DPHY0);
++	writel(DPHY_RESET_N, cam->csi + CSI_DPHY0);
++
++	cfg = FIELD_PREP(CSI_VC_DVP0, 0) | FIELD_PREP(CSI_VC_DVP1, 1) |
++	      CSI_UNPACK_EN | CSI_SYNC_SP_EN;
++	if (cam->lanes == 2)
++		cfg |= CSI_LANES_2;
++	if (cam->lane_inv)
++		cfg |= CSI_LANE_INV;
++	writel(cfg, cam->csi + CSI_CONFIG);
++	cam_dphy_timing(cam, rate_mbps);
++
++	writel(CSI_INT_ALL, cam->csi + CSI_INT_CLEAR);
++	writel(CSI_INT_ERRORS, cam->csi + CSI_INT_ENABLE);
++	writel(CSI_INT_ALL & ~CSI_INT_ERRORS, cam->csi + CSI_INT_MASK);
++
++	writel(cfg | CSI_EN, cam->csi + CSI_CONFIG);
++	phy = DPHY_RESET_N | DPHY_CL_EN | DPHY_DL0_EN | DPHY_DL0_FORCERX;
++	if (cam->lanes == 2)
++		phy |= DPHY_DL1_EN | DPHY_DL1_FORCERX;
++	writel(phy, cam->csi + CSI_DPHY0);
++}
++
++static void cam_csi_stop(struct cam_dev *cam)
++{
++	writel(DPHY_RESET_N, cam->csi + CSI_DPHY0);
++	writel(0, cam->csi + CSI_CONFIG);
++	writel(CSI_INT_ALL, cam->csi + CSI_INT_MASK);
++	writel(0, cam->csi + CSI_INT_ENABLE);
++	writel(CSI_INT_ALL, cam->csi + CSI_INT_CLEAR);
++}
++
++static irqreturn_t cam_csi_irq(int irq, void *data)
++{
++	struct cam_dev *cam = data;
++	u32 st = readl(cam->csi + CSI_INT_STATUS) & CSI_INT_ALL;
++
++	if (!st)
++		return IRQ_NONE;
++
++	writel(st, cam->csi + CSI_INT_CLEAR);
++	cam->csi_errors++;
++	dev_warn_ratelimited(cam->dev, "CSI-2 error%s%s%s%s%s (%#x)\n",
++			     st & CSI_INT_LANE_MERGE ? " lane-merge" : "",
++			     st & CSI_INT_ECC ? " ECC" : "",
++			     st & CSI_INT_CRC ? " CRC" : "",
++			     st & CSI_INT_SOT ? " SoT" : "",
++			     st & CSI_INT_SOT_SYNC ? " SoT-sync" : "", st);
++
++	return IRQ_HANDLED;
++}
++
++/* Buffer handling */
++
++static void cam_buffer_done(struct cam_dev *cam, struct cam_buffer *buf,
++			    enum vb2_buffer_state state)
++{
++	list_del(&buf->list);
++	buf->vb.vb2_buf.timestamp = ktime_get_ns();
++	buf->vb.sequence = cam->sequence;
++	buf->vb.field = V4L2_FIELD_NONE;
++	vb2_buffer_done(&buf->vb.vb2_buf, state);
++}
++
++/* A frame was stored at addr: hand its buffer out if a new one is ready */
++static void cam_frame_done(struct cam_dev *cam, u32 addr)
++{
++	struct cam_buffer *buf, *tmp, *found = NULL, *next;
++	ktime_t now = ktime_get();
++
++	if (cam->last_frame)
++		cam->frame_us = ktime_us_delta(now, cam->last_frame);
++	cam->last_frame = now;
++
++	list_for_each_entry(tmp, &cam->hw, list) {
++		if (lower_32_bits(tmp->addr) == addr) {
++			found = tmp;
++			break;
++		}
++	}
++	if (!found) {
++		/* Written after its buffer was handed out: a late switch */
++		cam->stray++;
++		dev_warn_ratelimited(cam->dev, "frame at %#x outside the ring\n",
++				     addr);
++		goto out;
++	}
++
++	if (found == cam->cur) {
++		next = list_first_entry_or_null(&cam->queued,
++						struct cam_buffer, list);
++		if (!next) {
++			cam->dropped++;
++			goto out;
++		}
++		list_move_tail(&next->list, &cam->hw);
++		cam_writer_set_buffer(cam, next);
++		cam->cur = next;
++	}
++
++	/* Buffers programmed before this one never got a frame */
++	list_for_each_entry_safe(buf, tmp, &cam->hw, list) {
++		if (buf == found)
++			break;
++		list_move(&buf->list, &cam->queued);
++	}
++	cam_buffer_done(cam, found, VB2_BUF_STATE_DONE);
++out:
++	cam->sequence++;
++}
++
++static irqreturn_t cam_dvp_irq(int irq, void *data)
++{
++	struct cam_dev *cam = data;
++	void __iomem *d = cam->dvp + DVP(0);
++	unsigned int i;
++	u32 st, addr;
++
++	st = readl(d + DVP_STATUS);
++	if (!(st & (DVP_STS_NORMAL | DVP_STS_MEM | DVP_STS_FRAME |
++		    DVP_STS_FIFO)))
++		return IRQ_NONE;
++	writel(DVP_INT_CLR_ALL, d + DVP_CTRL);
++
++	if (st & (DVP_STS_FRAME | DVP_STS_FIFO))
++		dev_warn_ratelimited(cam->dev, "writer error (status %#x)\n",
++				     st);
++
++	spin_lock(&cam->irqlock);
++	for (i = 0; i < CAM_MAX_POPS && cam->streaming; i++) {
++		if (!(readl(d + DVP_STATUS) & DVP_FRAME_VALID))
++			break;
++		addr = readl(d + DVP_FRAME_ADDR0);
++		writel(DVP_POP, d + DVP_CTRL);
++		if (cam->fmt->nv12 &&
++		    (readl(cam->dvp + DVP(1) + DVP_STATUS) & DVP_FRAME_VALID))
++			writel(DVP_POP, cam->dvp + DVP(1) + DVP_CTRL);
++		cam_frame_done(cam, addr);
++	}
++	spin_unlock(&cam->irqlock);
++
++	return IRQ_HANDLED;
++}
++
++/* CSI-2 receiver subdev */
++
++static int cam_link_freq_mbps(struct cam_dev *cam, const struct cam_format *f,
++			      u32 *rate_mbps)
++{
++	struct media_pad *remote;
++	s64 freq;
++
++	remote = media_pad_remote_pad_first(&cam->pads[CSI_PAD_SINK]);
++	if (!remote)
++		return -ENOLINK;
++
++	freq = v4l2_get_link_freq(remote, f->bpp, 2 * cam->lanes);
++	if (freq < 0)
++		return freq;
++
++	*rate_mbps = div_u64(2 * freq, 1000000);
++	if (!*rate_mbps || *rate_mbps > 1500)
++		return -ERANGE;
++
++	return 0;
++}
++
++static int cam_enable_streams(struct v4l2_subdev *sd,
++			      struct v4l2_subdev_state *state, u32 pad,
++			      u64 streams_mask)
++{
++	struct cam_dev *cam = sd_to_cam(sd);
++	const struct v4l2_mbus_framefmt *mf;
++	const struct cam_format *f;
++	int pattern = cam->pattern->val;
++	u32 rate_mbps;
++	int ret;
++
++	if (pattern != CAM_PATTERN_OFF) {
++		cam_tsrc_pattern(cam, pattern);
++		cam_tsrc_start(cam);
++		return 0;
++	}
++
++	if (!cam->sensor)
++		return -ENOLINK;
++
++	mf = v4l2_subdev_state_get_format(state, CSI_PAD_SINK);
++	f = cam_find_code(mf->code);
++	ret = cam_link_freq_mbps(cam, f, &rate_mbps);
++	if (ret) {
++		dev_err(cam->dev, "no usable link frequency (%d)\n", ret);
++		return ret;
++	}
++
++	cam_tsrc_sensor(cam);
++	cam_csi_start(cam, rate_mbps);
++	cam_tsrc_start(cam);
++
++	ret = v4l2_subdev_enable_streams(cam->sensor, cam->sensor_pad, BIT(0));
++	if (ret) {
++		cam_tsrc_stop(cam);
++		cam_csi_stop(cam);
++		return ret;
++	}
++	cam->sensor_streaming = true;
++
++	return 0;
++}
++
++static int cam_disable_streams(struct v4l2_subdev *sd,
++			       struct v4l2_subdev_state *state, u32 pad,
++			       u64 streams_mask)
++{
++	struct cam_dev *cam = sd_to_cam(sd);
++
++	cam_tsrc_stop(cam);
++	if (cam->sensor_streaming) {
++		cam_csi_stop(cam);
++		v4l2_subdev_disable_streams(cam->sensor, cam->sensor_pad,
++					    BIT(0));
++		cam->sensor_streaming = false;
++	}
++
++	return 0;
++}
++
++static void cam_adjust_mbus(struct v4l2_mbus_framefmt *mf)
++{
++	if (!cam_find_code(mf->code))
++		mf->code = MEDIA_BUS_FMT_YUYV8_1X16;
++	mf->width = clamp(ALIGN(mf->width, CAM_STEP_W), CAM_MIN_W, CAM_MAX_W);
++	mf->height = clamp(ALIGN(mf->height, CAM_STEP_H), CAM_MIN_H,
++			   CAM_MAX_H);
++	mf->field = V4L2_FIELD_NONE;
++	if (mf->colorspace == V4L2_COLORSPACE_DEFAULT)
++		mf->colorspace = V4L2_COLORSPACE_SRGB;
++}
++
++static int cam_init_state(struct v4l2_subdev *sd,
++			  struct v4l2_subdev_state *state)
++{
++	struct v4l2_mbus_framefmt *mf;
++	unsigned int pad;
++
++	for (pad = 0; pad < CSI_NUM_PADS; pad++) {
++		mf = v4l2_subdev_state_get_format(state, pad);
++		*mf = (struct v4l2_mbus_framefmt) {
++			.code = MEDIA_BUS_FMT_YUYV8_1X16,
++			.width = CAM_DEF_W,
++			.height = CAM_DEF_H,
++			.field = V4L2_FIELD_NONE,
++			.colorspace = V4L2_COLORSPACE_SRGB,
++		};
++	}
++
++	return 0;
++}
++
++static int cam_enum_mbus_code(struct v4l2_subdev *sd,
++			      struct v4l2_subdev_state *state,
++			      struct v4l2_subdev_mbus_code_enum *code)
++{
++	unsigned int i, n = 0;
++
++	if (code->pad == CSI_PAD_SOURCE) {
++		if (code->index)
++			return -EINVAL;
++		code->code = v4l2_subdev_state_get_format(state,
++							  CSI_PAD_SINK)->code;
++		return 0;
++	}
++
++	for (i = 0; i < ARRAY_SIZE(cam_formats); i++) {
++		/* NV12 shares its bus code with YUYV */
++		if (cam_formats[i].nv12)
++			continue;
++		if (n++ == code->index) {
++			code->code = cam_formats[i].code;
++			return 0;
++		}
++	}
++
++	return -EINVAL;
++}
++
++static int cam_enum_frame_size(struct v4l2_subdev *sd,
++			       struct v4l2_subdev_state *state,
++			       struct v4l2_subdev_frame_size_enum *fse)
++{
++	if (fse->index || !cam_find_code(fse->code))
++		return -EINVAL;
++
++	fse->min_width = CAM_MIN_W;
++	fse->max_width = CAM_MAX_W;
++	fse->min_height = CAM_MIN_H;
++	fse->max_height = CAM_MAX_H;
++
++	return 0;
++}
++
++static int cam_set_fmt(struct v4l2_subdev *sd,
++		       const struct v4l2_subdev_client_info *ci,
++		       struct v4l2_subdev_state *state,
++		       struct v4l2_subdev_format *fmt)
++{
++	struct v4l2_mbus_framefmt *mf;
++
++	if (fmt->which == V4L2_SUBDEV_FORMAT_ACTIVE &&
++	    v4l2_subdev_is_streaming(sd))
++		return -EBUSY;
++
++	/* The source pad follows the sink pad */
++	if (fmt->pad == CSI_PAD_SOURCE)
++		return v4l2_subdev_get_fmt(sd, state, fmt);
++
++	cam_adjust_mbus(&fmt->format);
++	mf = v4l2_subdev_state_get_format(state, CSI_PAD_SINK);
++	*mf = fmt->format;
++	mf = v4l2_subdev_state_get_format(state, CSI_PAD_SOURCE);
++	*mf = fmt->format;
++
++	return 0;
++}
++
++static const struct v4l2_subdev_pad_ops cam_pad_ops = {
++	.enum_mbus_code		= cam_enum_mbus_code,
++	.enum_frame_size	= cam_enum_frame_size,
++	.get_fmt		= v4l2_subdev_get_fmt,
++	.set_fmt		= cam_set_fmt,
++	.enable_streams		= cam_enable_streams,
++	.disable_streams	= cam_disable_streams,
++};
++
++static const struct v4l2_subdev_core_ops cam_core_ops = {
++	.subscribe_event	= v4l2_ctrl_subdev_subscribe_event,
++	.unsubscribe_event	= v4l2_event_subdev_unsubscribe,
++};
++
++static const struct v4l2_subdev_ops cam_subdev_ops = {
++	.core	= &cam_core_ops,
++	.pad	= &cam_pad_ops,
++};
++
++static const struct v4l2_subdev_internal_ops cam_internal_ops = {
++	.init_state	= cam_init_state,
++};
++
++static const struct media_entity_operations cam_subdev_entity_ops = {
++	.link_validate	= v4l2_subdev_link_validate,
++};
++
++/* Sensor */
++
++static int cam_notify_bound(struct v4l2_async_notifier *notifier,
++			    struct v4l2_subdev *sd,
++			    struct v4l2_async_connection *asc)
++{
++	struct cam_dev *cam = container_of(notifier, struct cam_dev, notifier);
++	int pad, ret;
++
++	pad = media_entity_get_fwnode_pad(&sd->entity, asc->match.fwnode,
++					  MEDIA_PAD_FL_SOURCE);
++	if (pad < 0)
++		return dev_err_probe(cam->dev, pad, "no source pad on %s\n",
++				     sd->name);
++
++	ret = media_create_pad_link(&sd->entity, pad, &cam->sd.entity,
++				    CSI_PAD_SINK, MEDIA_LNK_FL_ENABLED |
++				    MEDIA_LNK_FL_IMMUTABLE);
++	if (ret)
++		return ret;
++
++	cam->sensor = sd;
++	cam->sensor_pad = pad;
++	dev_info(cam->dev, "sensor %s bound\n", sd->name);
++
++	return 0;
++}
++
++static void cam_notify_unbind(struct v4l2_async_notifier *notifier,
++			      struct v4l2_subdev *sd,
++			      struct v4l2_async_connection *asc)
++{
++	struct cam_dev *cam = container_of(notifier, struct cam_dev, notifier);
++
++	cam->sensor = NULL;
++}
++
++static int cam_notify_complete(struct v4l2_async_notifier *notifier)
++{
++	struct cam_dev *cam = container_of(notifier, struct cam_dev, notifier);
++
++	return v4l2_device_register_subdev_nodes(&cam->v4l2_dev);
++}
++
++static const struct v4l2_async_notifier_operations cam_notify_ops = {
++	.bound		= cam_notify_bound,
++	.unbind		= cam_notify_unbind,
++	.complete	= cam_notify_complete,
++};
++
++/* Returns 1 with a sensor to wait for, 0 without one */
++static int cam_parse_endpoint(struct cam_dev *cam)
++{
++	struct v4l2_fwnode_endpoint vep = { .bus_type = V4L2_MBUS_CSI2_DPHY };
++	struct v4l2_async_connection *asc;
++	struct fwnode_handle *ep;
++	unsigned int i;
++	int ret;
++
++	ep = fwnode_graph_get_endpoint_by_id(dev_fwnode(cam->dev), 0, 0,
++					     FWNODE_GRAPH_ENDPOINT_NEXT);
++	if (!ep)
++		return 0;
++
++	ret = v4l2_fwnode_endpoint_parse(ep, &vep);
++	if (ret) {
++		dev_err(cam->dev, "invalid endpoint (%d)\n", ret);
++		goto out;
++	}
++
++	cam->lanes = vep.bus.mipi_csi2.num_data_lanes;
++	if (cam->lanes < 1 || cam->lanes > 2) {
++		dev_err(cam->dev, "%u data lanes, need 1 or 2\n", cam->lanes);
++		ret = -EINVAL;
++		goto out;
++	}
++	for (i = 0; i < cam->lanes; i++) {
++		if (vep.bus.mipi_csi2.data_lanes[i] != 1 + (cam->lanes - 1 - i))
++			break;
++	}
++	/* data-lanes = <2 1> swaps the two lanes */
++	cam->lane_inv = cam->lanes == 2 && i == 2;
++	if (vep.bus.mipi_csi2.clock_lane != 0 ||
++	    vep.bus.mipi_csi2.flags & V4L2_MBUS_CSI2_NONCONTINUOUS_CLOCK)
++		dev_dbg(cam->dev, "clock lane settings ignored\n");
++
++	asc = v4l2_async_nf_add_fwnode_remote(&cam->notifier, ep,
++					      struct v4l2_async_connection);
++	if (IS_ERR(asc)) {
++		ret = PTR_ERR(asc);
++		goto out;
++	}
++	ret = 1;
++out:
++	fwnode_handle_put(ep);
++
++	return ret;
++}
++
++/* Capture video node */
++
++static void cam_prepare_format(struct v4l2_pix_format *pix)
++{
++	const struct cam_format *f = cam_find_fourcc(pix->pixelformat);
++
++	if (!f) {
++		f = &cam_formats[0];
++		pix->pixelformat = f->fourcc;
++	}
++
++	pix->width = clamp(ALIGN(pix->width, CAM_STEP_W), CAM_MIN_W,
++			   CAM_MAX_W);
++	pix->height = clamp(ALIGN(pix->height, CAM_STEP_H), CAM_MIN_H,
++			    CAM_MAX_H);
++	pix->field = V4L2_FIELD_NONE;
++	pix->bytesperline = pix->width * f->cpp;
++	pix->sizeimage = pix->bytesperline * pix->height;
++	if (f->nv12)
++		pix->sizeimage += pix->sizeimage / 2;
++	if (pix->colorspace == V4L2_COLORSPACE_DEFAULT)
++		pix->colorspace = V4L2_COLORSPACE_SRGB;
++}
++
++static int cam_querycap(struct file *file, void *priv,
++			struct v4l2_capability *cap)
++{
++	strscpy(cap->driver, CAM_NAME, sizeof(cap->driver));
++	strscpy(cap->card, "BL808 MIPI CSI-2 capture", sizeof(cap->card));
++
++	return 0;
++}
++
++static int cam_enum_fmt(struct file *file, void *priv,
++			struct v4l2_fmtdesc *f)
++{
++	unsigned int i, n = 0;
++
++	for (i = 0; i < ARRAY_SIZE(cam_formats); i++) {
++		if (f->mbus_code && cam_formats[i].code != f->mbus_code)
++			continue;
++		if (n++ == f->index) {
++			f->pixelformat = cam_formats[i].fourcc;
++			return 0;
++		}
++	}
++
++	return -EINVAL;
++}
++
++static int cam_enum_framesizes(struct file *file, void *priv,
++			       struct v4l2_frmsizeenum *fsize)
++{
++	if (fsize->index || !cam_find_fourcc(fsize->pixel_format))
++		return -EINVAL;
++
++	fsize->type = V4L2_FRMSIZE_TYPE_STEPWISE;
++	fsize->stepwise = (struct v4l2_frmsize_stepwise) {
++		CAM_MIN_W, CAM_MAX_W, CAM_STEP_W,
++		CAM_MIN_H, CAM_MAX_H, CAM_STEP_H,
++	};
++
++	return 0;
++}
++
++static int cam_g_fmt(struct file *file, void *priv, struct v4l2_format *f)
++{
++	struct cam_dev *cam = video_drvdata(file);
++
++	f->fmt.pix = cam->pix;
++
++	return 0;
++}
++
++static int cam_try_fmt(struct file *file, void *priv, struct v4l2_format *f)
++{
++	cam_prepare_format(&f->fmt.pix);
++
++	return 0;
++}
++
++static int cam_s_fmt(struct file *file, void *priv, struct v4l2_format *f)
++{
++	struct cam_dev *cam = video_drvdata(file);
++
++	if (vb2_is_busy(&cam->queue))
++		return -EBUSY;
++
++	cam_prepare_format(&f->fmt.pix);
++	cam->pix = f->fmt.pix;
++	cam->fmt = cam_find_fourcc(cam->pix.pixelformat);
++
++	return 0;
++}
++
++static const struct v4l2_ioctl_ops cam_ioctl_ops = {
++	.vidioc_querycap		= cam_querycap,
++	.vidioc_enum_fmt_vid_cap	= cam_enum_fmt,
++	.vidioc_enum_framesizes		= cam_enum_framesizes,
++	.vidioc_g_fmt_vid_cap		= cam_g_fmt,
++	.vidioc_try_fmt_vid_cap		= cam_try_fmt,
++	.vidioc_s_fmt_vid_cap		= cam_s_fmt,
++	.vidioc_reqbufs			= vb2_ioctl_reqbufs,
++	.vidioc_create_bufs		= vb2_ioctl_create_bufs,
++	.vidioc_prepare_buf		= vb2_ioctl_prepare_buf,
++	.vidioc_querybuf		= vb2_ioctl_querybuf,
++	.vidioc_qbuf			= vb2_ioctl_qbuf,
++	.vidioc_dqbuf			= vb2_ioctl_dqbuf,
++	.vidioc_expbuf			= vb2_ioctl_expbuf,
++	.vidioc_streamon		= vb2_ioctl_streamon,
++	.vidioc_streamoff		= vb2_ioctl_streamoff,
++	.vidioc_subscribe_event		= v4l2_ctrl_subscribe_event,
++	.vidioc_unsubscribe_event	= v4l2_event_unsubscribe,
++};
++
++/* The video format must match what the receiver sends */
++static int cam_check_pipeline(struct cam_dev *cam)
++{
++	struct v4l2_subdev_state *state;
++	const struct v4l2_mbus_framefmt *mf;
++	int ret = 0;
++
++	state = v4l2_subdev_lock_and_get_active_state(&cam->sd);
++	mf = v4l2_subdev_state_get_format(state, CSI_PAD_SOURCE);
++	if (mf->code != cam->fmt->code || mf->width != cam->pix.width ||
++	    mf->height != cam->pix.height) {
++		dev_dbg(cam->dev, "format mismatch: %#x %ux%u vs %p4cc %ux%u\n",
++			mf->code, mf->width, mf->height, &cam->pix.pixelformat,
++			cam->pix.width, cam->pix.height);
++		ret = -EPIPE;
++	}
++	v4l2_subdev_unlock_state(state);
++
++	return ret;
++}
++
++static int cam_queue_setup(struct vb2_queue *q, unsigned int *nbuffers,
++			   unsigned int *nplanes, unsigned int sizes[],
++			   struct device *alloc_devs[])
++{
++	struct cam_dev *cam = vb2_get_drv_priv(q);
++
++	if (*nplanes)
++		return sizes[0] < cam->pix.sizeimage ? -EINVAL : 0;
++
++	*nplanes = 1;
++	sizes[0] = cam->pix.sizeimage;
++
++	return 0;
++}
++
++static int cam_buf_prepare(struct vb2_buffer *vb)
++{
++	struct cam_dev *cam = vb2_get_drv_priv(vb->vb2_queue);
++	struct cam_buffer *buf = to_cam_buffer(to_vb2_v4l2_buffer(vb));
++
++	if (vb2_plane_size(vb, 0) < cam->pix.sizeimage)
++		return -EINVAL;
++
++	buf->addr = vb2_dma_contig_plane_dma_addr(vb, 0);
++	if (!IS_ALIGNED(buf->addr, CAM_DMA_ALIGN) ||
++	    upper_32_bits(buf->addr))
++		return -EINVAL;
++
++	vb2_set_plane_payload(vb, 0, cam->pix.sizeimage);
++
++	return 0;
++}
++
++static void cam_buf_queue(struct vb2_buffer *vb)
++{
++	struct cam_dev *cam = vb2_get_drv_priv(vb->vb2_queue);
++	struct cam_buffer *buf = to_cam_buffer(to_vb2_v4l2_buffer(vb));
++	unsigned long flags;
++
++	spin_lock_irqsave(&cam->irqlock, flags);
++	list_add_tail(&buf->list, &cam->queued);
++	spin_unlock_irqrestore(&cam->irqlock, flags);
++}
++
++static void cam_return_buffers(struct cam_dev *cam, enum vb2_buffer_state state)
++{
++	struct cam_buffer *buf, *tmp;
++	unsigned long flags;
++
++	spin_lock_irqsave(&cam->irqlock, flags);
++	list_for_each_entry_safe(buf, tmp, &cam->hw, list)
++		cam_buffer_done(cam, buf, state);
++	list_for_each_entry_safe(buf, tmp, &cam->queued, list)
++		cam_buffer_done(cam, buf, state);
++	cam->cur = NULL;
++	spin_unlock_irqrestore(&cam->irqlock, flags);
++}
++
++static int cam_tsrc_claim(struct cam_dev *cam)
++{
++	if (readl(cam->tsrc + TSRC_CONFIG) & TSRC_EN) {
++		dev_dbg(cam->dev, "TSRC0 busy (OSD running?)\n");
++		return -EBUSY;
++	}
++
++	return 0;
++}
++
++static int cam_start_streaming(struct vb2_queue *q, unsigned int count)
++{
++	struct cam_dev *cam = vb2_get_drv_priv(q);
++	struct cam_buffer *first;
++	u32 bytes = cam_plane_bytes(cam), mode;
++	unsigned long flags;
++	int ret;
++
++	ret = video_device_pipeline_alloc_start(&cam->vdev);
++	if (ret)
++		goto err_return;
++
++	ret = cam_check_pipeline(cam);
++	if (ret)
++		goto err_pipeline;
++
++	ret = pm_runtime_resume_and_get(cam->dev);
++	if (ret)
++		goto err_pipeline;
++
++	ret = cam_tsrc_claim(cam);
++	if (ret)
++		goto err_pm;
++
++	cam_route(cam);
++	if (cam->fmt->nv12) {
++		cam_writer_setup(cam, 0, bytes,
++				 FIELD_PREP(DVP_DATA_MODE, DVP_DATA_8BIT),
++				 DVP_INT_NORMAL_EN | DVP_INT_FRAME_EN |
++				 DVP_INT_FIFO_EN);
++		cam_writer_setup(cam, 1, bytes / 2,
++				 FIELD_PREP(DVP_DATA_MODE, DVP_DATA_8BIT) |
++				 DVP_BSEL_HIGH | DVP_VSUB_EN, 0);
++	} else {
++		mode = cam->fmt->cpp == 1 ? DVP_DATA_8BIT : DVP_DATA_16BIT;
++		cam_writer_setup(cam, 0, bytes,
++				 FIELD_PREP(DVP_DATA_MODE, mode),
++				 DVP_INT_NORMAL_EN | DVP_INT_FRAME_EN |
++				 DVP_INT_FIFO_EN);
++	}
++
++	spin_lock_irqsave(&cam->irqlock, flags);
++	first = list_first_entry(&cam->queued, struct cam_buffer, list);
++	list_move_tail(&first->list, &cam->hw);
++	cam->cur = first;
++	cam_writer_set_buffer(cam, first);
++	cam->sequence = 0;
++	cam->last_frame = 0;
++	cam->frame_us = 0;
++	cam->streaming = true;
++	spin_unlock_irqrestore(&cam->irqlock, flags);
++
++	cam_writers_enable(cam);
++
++	ret = v4l2_subdev_enable_streams(&cam->sd, CSI_PAD_SOURCE, BIT(0));
++	if (ret)
++		goto err_writers;
++
++	return 0;
++
++err_writers:
++	spin_lock_irqsave(&cam->irqlock, flags);
++	cam->streaming = false;
++	spin_unlock_irqrestore(&cam->irqlock, flags);
++	cam_writers_disable(cam);
++	cam_writer_stop(cam, 0);
++	if (cam->fmt->nv12)
++		cam_writer_stop(cam, 1);
++err_pm:
++	pm_runtime_put(cam->dev);
++err_pipeline:
++	video_device_pipeline_stop(&cam->vdev);
++err_return:
++	cam_return_buffers(cam, VB2_BUF_STATE_QUEUED);
++
++	return ret;
++}
++
++static void cam_stop_streaming(struct vb2_queue *q)
++{
++	struct cam_dev *cam = vb2_get_drv_priv(q);
++	unsigned long flags;
++	u32 frame_us;
++
++	spin_lock_irqsave(&cam->irqlock, flags);
++	cam->streaming = false;
++	frame_us = cam->frame_us ?: 100000;
++	spin_unlock_irqrestore(&cam->irqlock, flags);
++
++	/*
++	 * Let the writers finish their frame with the source still running,
++	 * then stop the source and reset the writers once they are idle.
++	 */
++	cam_writers_disable(cam);
++	fsleep(2 * min(frame_us, 200000U));
++	v4l2_subdev_disable_streams(&cam->sd, CSI_PAD_SOURCE, BIT(0));
++	cam_writer_stop(cam, 0);
++	if (cam->fmt->nv12)
++		cam_writer_stop(cam, 1);
++
++	pm_runtime_put(cam->dev);
++	video_device_pipeline_stop(&cam->vdev);
++	cam_return_buffers(cam, VB2_BUF_STATE_ERROR);
++
++	dev_dbg(cam->dev, "stopped: %u frames, %lu dropped, %lu stray, %lu CSI errors\n",
++		cam->sequence, cam->dropped, cam->stray, cam->csi_errors);
++}
++
++static const struct vb2_ops cam_vb2_ops = {
++	.queue_setup		= cam_queue_setup,
++	.buf_prepare		= cam_buf_prepare,
++	.buf_queue		= cam_buf_queue,
++	.start_streaming	= cam_start_streaming,
++	.stop_streaming		= cam_stop_streaming,
++};
++
++static const struct v4l2_file_operations cam_fops = {
++	.owner		= THIS_MODULE,
++	.open		= v4l2_fh_open,
++	.release	= vb2_fop_release,
++	.read		= vb2_fop_read,
++	.poll		= vb2_fop_poll,
++	.unlocked_ioctl	= video_ioctl2,
++	.mmap		= vb2_fop_mmap,
++};
++
++static int cam_register_video(struct cam_dev *cam)
++{
++	struct video_device *vdev = &cam->vdev;
++	struct vb2_queue *q = &cam->queue;
++	int ret;
++
++	cam->pix = (struct v4l2_pix_format) {
++		.width = CAM_DEF_W,
++		.height = CAM_DEF_H,
++		.pixelformat = V4L2_PIX_FMT_YUYV,
++	};
++	cam_prepare_format(&cam->pix);
++	cam->fmt = cam_find_fourcc(cam->pix.pixelformat);
++
++	q->type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
++	q->io_modes = VB2_MMAP | VB2_DMABUF | VB2_READ;
++	q->drv_priv = cam;
++	q->buf_struct_size = sizeof(struct cam_buffer);
++	q->ops = &cam_vb2_ops;
++	q->mem_ops = &vb2_dma_contig_memops;
++	q->timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC;
++	q->min_queued_buffers = 1;
++	q->lock = &cam->lock;
++	q->dev = cam->dev;
++	ret = vb2_queue_init(q);
++	if (ret)
++		return ret;
++
++	strscpy(vdev->name, "bl808-capture", sizeof(vdev->name));
++	vdev->release = video_device_release_empty;
++	vdev->fops = &cam_fops;
++	vdev->ioctl_ops = &cam_ioctl_ops;
++	vdev->v4l2_dev = &cam->v4l2_dev;
++	vdev->queue = q;
++	vdev->lock = &cam->lock;
++	vdev->device_caps = V4L2_CAP_VIDEO_CAPTURE | V4L2_CAP_STREAMING |
++			    V4L2_CAP_READWRITE | V4L2_CAP_IO_MC;
++	vdev->vfl_dir = VFL_DIR_RX;
++	video_set_drvdata(vdev, cam);
++
++	cam->vdev_pad.flags = MEDIA_PAD_FL_SINK | MEDIA_PAD_FL_MUST_CONNECT;
++	ret = media_entity_pads_init(&vdev->entity, 1, &cam->vdev_pad);
++	if (ret)
++		return ret;
++
++	ret = video_register_device(vdev, VFL_TYPE_VIDEO, -1);
++	if (ret)
++		goto err_entity;
++
++	ret = media_create_pad_link(&cam->sd.entity, CSI_PAD_SOURCE,
++				    &vdev->entity, 0,
++				    MEDIA_LNK_FL_ENABLED |
++				    MEDIA_LNK_FL_IMMUTABLE);
++	if (ret)
++		goto err_video;
++
++	return 0;
++
++err_video:
++	video_unregister_device(vdev);
++err_entity:
++	media_entity_cleanup(&vdev->entity);
++
++	return ret;
++}
++
++static int cam_register_subdev(struct cam_dev *cam)
++{
++	struct v4l2_subdev *sd = &cam->sd;
++	int ret;
++
++	v4l2_subdev_init(sd, &cam_subdev_ops);
++	sd->internal_ops = &cam_internal_ops;
++	sd->owner = THIS_MODULE;
++	sd->dev = cam->dev;
++	sd->flags |= V4L2_SUBDEV_FL_HAS_DEVNODE | V4L2_SUBDEV_FL_HAS_EVENTS;
++	sd->entity.function = MEDIA_ENT_F_VID_IF_BRIDGE;
++	sd->entity.ops = &cam_subdev_entity_ops;
++	snprintf(sd->name, sizeof(sd->name), "%s", CAM_NAME);
++	v4l2_set_subdevdata(sd, cam);
++
++	v4l2_ctrl_handler_init(&cam->ctrls, 1);
++	cam->pattern =
++		v4l2_ctrl_new_std_menu_items(&cam->ctrls, NULL,
++					     V4L2_CID_TEST_PATTERN,
++					     ARRAY_SIZE(cam_pattern_menu) - 1,
++					     0, 0, cam_pattern_menu);
++	if (cam->ctrls.error) {
++		ret = cam->ctrls.error;
++		goto err_ctrls;
++	}
++	sd->ctrl_handler = &cam->ctrls;
++
++	cam->pads[CSI_PAD_SINK].flags = MEDIA_PAD_FL_SINK;
++	cam->pads[CSI_PAD_SOURCE].flags = MEDIA_PAD_FL_SOURCE |
++					   MEDIA_PAD_FL_MUST_CONNECT;
++	ret = media_entity_pads_init(&sd->entity, CSI_NUM_PADS, cam->pads);
++	if (ret)
++		goto err_ctrls;
++
++	ret = v4l2_subdev_init_finalize(sd);
++	if (ret)
++		goto err_entity;
++
++	ret = v4l2_device_register_subdev(&cam->v4l2_dev, sd);
++	if (ret)
++		goto err_state;
++
++	return 0;
++
++err_state:
++	v4l2_subdev_cleanup(sd);
++err_entity:
++	media_entity_cleanup(&sd->entity);
++err_ctrls:
++	v4l2_ctrl_handler_free(&cam->ctrls);
++
++	return ret;
++}
++
++static void cam_unregister_subdev(struct cam_dev *cam)
++{
++	v4l2_device_unregister_subdev(&cam->sd);
++	v4l2_subdev_cleanup(&cam->sd);
++	media_entity_cleanup(&cam->sd.entity);
++	v4l2_ctrl_handler_free(&cam->ctrls);
++}
++
++static int cam_runtime_resume(struct device *d)
++{
++	struct cam_dev *cam = dev_get_drvdata(d);
++
++	return clk_prepare_enable(cam->clk);
++}
++
++static int cam_runtime_suspend(struct device *d)
++{
++	struct cam_dev *cam = dev_get_drvdata(d);
++
++	clk_disable_unprepare(cam->clk);
++
++	return 0;
++}
++
++/* TSRC0 and the crossbar are shared with the OSD: map without claiming */
++static void __iomem *cam_ioremap_shared(struct platform_device *pdev,
++					const char *name)
++{
++	struct resource *res;
++
++	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, name);
++	if (!res)
++		return IOMEM_ERR_PTR(-EINVAL);
++
++	return devm_ioremap(&pdev->dev, res->start, resource_size(res)) ?:
++	       IOMEM_ERR_PTR(-ENOMEM);
++}
++
++static int cam_probe(struct platform_device *pdev)
++{
++	struct device *d = &pdev->dev;
++	struct cam_dev *cam;
++	int irq, ret, sensor;
++
++	cam = devm_kzalloc_obj(d, *cam);
++	if (!cam)
++		return -ENOMEM;
++
++	cam->dev = d;
++	mutex_init(&cam->lock);
++	spin_lock_init(&cam->irqlock);
++	INIT_LIST_HEAD(&cam->queued);
++	INIT_LIST_HEAD(&cam->hw);
++	platform_set_drvdata(pdev, cam);
++
++	cam->csi = devm_platform_ioremap_resource_byname(pdev, "csi");
++	if (IS_ERR(cam->csi))
++		return PTR_ERR(cam->csi);
++
++	cam->dvp = devm_platform_ioremap_resource_byname(pdev, "dvp");
++	if (IS_ERR(cam->dvp))
++		return PTR_ERR(cam->dvp);
++
++	cam->tsrc = cam_ioremap_shared(pdev, "tsrc");
++	if (IS_ERR(cam->tsrc))
++		return PTR_ERR(cam->tsrc);
++
++	cam->misc = cam_ioremap_shared(pdev, "misc");
++	if (IS_ERR(cam->misc))
++		return PTR_ERR(cam->misc);
++
++	cam->glb = syscon_regmap_lookup_by_phandle(d->of_node, "bflb,glb");
++	if (IS_ERR(cam->glb))
++		return dev_err_probe(d, PTR_ERR(cam->glb),
++				     "failed to get GLB\n");
++
++	cam->mm_glb = syscon_regmap_lookup_by_phandle(d->of_node,
++						      "bflb,mm-glb");
++	if (IS_ERR(cam->mm_glb))
++		return dev_err_probe(d, PTR_ERR(cam->mm_glb),
++				     "failed to get MM_GLB\n");
++
++	cam->clk = devm_clk_get(d, NULL);
++	if (IS_ERR(cam->clk))
++		return dev_err_probe(d, PTR_ERR(cam->clk),
++				     "failed to get clock\n");
++
++	irq = platform_get_irq_byname(pdev, "dvp");
++	if (irq < 0)
++		return irq;
++	ret = devm_request_irq(d, irq, cam_dvp_irq, 0, dev_name(d), cam);
++	if (ret)
++		return ret;
++
++	irq = platform_get_irq_byname(pdev, "csi");
++	if (irq < 0)
++		return irq;
++	ret = devm_request_irq(d, irq, cam_csi_irq, 0, dev_name(d), cam);
++	if (ret)
++		return ret;
++
++	ret = dma_set_mask_and_coherent(d, DMA_BIT_MASK(32));
++	if (ret)
++		return ret;
++
++	ret = devm_pm_runtime_enable(d);
++	if (ret)
++		return ret;
++
++	cam->mdev.dev = d;
++	strscpy(cam->mdev.model, "BL808 camera", sizeof(cam->mdev.model));
++	media_device_init(&cam->mdev);
++	cam->v4l2_dev.mdev = &cam->mdev;
++
++	ret = v4l2_device_register(d, &cam->v4l2_dev);
++	if (ret)
++		goto err_media;
++
++	ret = cam_register_subdev(cam);
++	if (ret)
++		goto err_v4l2;
++
++	ret = cam_register_video(cam);
++	if (ret)
++		goto err_subdev;
++
++	v4l2_async_nf_init(&cam->notifier, &cam->v4l2_dev);
++	cam->notifier.ops = &cam_notify_ops;
++	sensor = cam_parse_endpoint(cam);
++	if (sensor < 0) {
++		ret = sensor;
++		goto err_notifier;
++	}
++	if (sensor) {
++		ret = v4l2_async_nf_register(&cam->notifier);
++		if (ret)
++			goto err_notifier;
++	} else {
++		ret = v4l2_device_register_subdev_nodes(&cam->v4l2_dev);
++		if (ret)
++			goto err_notifier;
++	}
++
++	ret = media_device_register(&cam->mdev);
++	if (ret)
++		goto err_unregister_nf;
++
++	dev_info(d, "registered as /dev/video%d%s\n", cam->vdev.num,
++		 sensor ? "" : ", no sensor (test pattern only)");
++
++	return 0;
++
++err_unregister_nf:
++	v4l2_async_nf_unregister(&cam->notifier);
++err_notifier:
++	v4l2_async_nf_cleanup(&cam->notifier);
++	video_unregister_device(&cam->vdev);
++	media_entity_cleanup(&cam->vdev.entity);
++err_subdev:
++	cam_unregister_subdev(cam);
++err_v4l2:
++	v4l2_device_unregister(&cam->v4l2_dev);
++err_media:
++	media_device_cleanup(&cam->mdev);
++
++	return ret;
++}
++
++static void cam_remove(struct platform_device *pdev)
++{
++	struct cam_dev *cam = platform_get_drvdata(pdev);
++
++	media_device_unregister(&cam->mdev);
++	v4l2_async_nf_unregister(&cam->notifier);
++	v4l2_async_nf_cleanup(&cam->notifier);
++	video_unregister_device(&cam->vdev);
++	media_entity_cleanup(&cam->vdev.entity);
++	cam_unregister_subdev(cam);
++	v4l2_device_unregister(&cam->v4l2_dev);
++	media_device_cleanup(&cam->mdev);
++}
++
++static const struct dev_pm_ops cam_pm_ops = {
++	RUNTIME_PM_OPS(cam_runtime_suspend, cam_runtime_resume, NULL)
++};
++
++static const struct of_device_id cam_of_match[] = {
++	{ .compatible = "bflb,bl808-csi" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, cam_of_match);
++
++static struct platform_driver cam_driver = {
++	.probe	= cam_probe,
++	.remove	= cam_remove,
++	.driver	= {
++		.name		= CAM_NAME,
++		.of_match_table	= cam_of_match,
++		.pm		= pm_ptr(&cam_pm_ops),
++	},
++};
++module_platform_driver(cam_driver);
++
++MODULE_DESCRIPTION("Bouffalo Lab BL808 MIPI CSI-2 receiver and capture driver");
++MODULE_LICENSE("GPL");
+-- 
+2.43.0
+

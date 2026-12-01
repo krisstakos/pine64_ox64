@@ -511,6 +511,43 @@ and 7 of yoloface are bit-exact against the numpy model in
 - Not done: running a whole model (the blai runtime port still uses the
   debugfs driver), activation-table use, instruction-stream validation.
 
+## Camera (MIPI CSI-2)
+
+`ox64/csi-bflb` (patches in [patches/csi/](patches/csi/)) adds a media
+controller driver for the BL808 camera input, `bl808-csi`. The sensor
+reference clock is in the clock driver
+([patches/clk-mclk/](patches/clk-mclk/), fixups for `ox64/clk-bflb`).
+Board-tested 2026-12-01 with the TSRC test pattern only (no camera).
+
+- Path: CSI-2 receiver + D-PHY (0x3001A000, IRQ 53) -> TSRC0 (0x30012800)
+  -> DSP2 crossbar (DSP2_MISC 0x30010000) -> DVP2AXI writers 2 and 3
+  (0x30012200, IRQ 31). TSRC0 and the crossbar are shared with the OSD
+  driver, so the two cannot stream at once; the test kernel leaves the OSD
+  off.
+- Nodes: subdev `bl808-csi` (sink pad from the sensor, source pad to the
+  capture node), video node `bl808-capture`. Formats YUYV, NV12 (writer 3
+  stores the UV plane), SBGGR8, SBGGR10. `V4L2_CID_TEST_PATTERN` on the
+  subdev turns on the TSRC fake-data generator (1 = line counter,
+  2 = fixed value).
+- Writer addressing, measured on the board: in software mode the writer
+  keeps a running pointer and only wraps it at ADDR + MEM_BCNT x 128, so a
+  new ADDR does not start the next frame there. The driver uses hardware
+  mode with HW_MODE_FWRAP (CFG bit 11): each frame starts at the ADDR
+  latched when the frame begins. At the frame-done interrupt the next frame
+  is already being written to the buffer in ADDR, so that buffer is held
+  back for a frame. MEM_BCNT stays one frame so a runaway frame wraps inside
+  its buffer.
+- Sensor clock: `glb_clk BL808_GLB_CAM_REF` (GLB_CAM_CFG0 0x420: source
+  xtal / Wi-Fi PLL / 10 / CPU PLL / 4, divider 1..4, gate) and the chip
+  clock outputs `BL808_GLB_CLK_OUT0..3` (GLB_DIG_CLK_CFG2 0x258). GPIO n in
+  pinctrl function `clock` drives CLK_OUT n % 4. The boot setup gives
+  `glb_cam_ref` 24 MHz (96 MHz / 4), what the vendor uses for sensors. A
+  sensor node takes `clocks = <&glb_clk BL808_GLB_CLK_OUTn>`.
+- Test: `scripts/board/csi-test.c` (see TESTING.md).
+- Not tested (no camera): the MIPI PLL power-up, D-PHY settle timing, lane
+  configuration and the sensor data path; the MCLK has not been measured on
+  a pin.
+
 ## Clock consumers
 
 Since 2026-11-28 every enabled peripheral takes its clock from the clock driver;

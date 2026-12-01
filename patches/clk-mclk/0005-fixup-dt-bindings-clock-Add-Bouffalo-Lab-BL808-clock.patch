@@ -1,0 +1,39 @@
+From 001aa35b675e12e621a0ced7f1ac087769340954 Mon Sep 17 00:00:00 2001
+From: ox64-dev <ox64-dev@example.invalid>
+Date: Tue, 01 Dec 2026 08:23:09 +0000
+Subject: [PATCH 5/5] fixup! dt-bindings: clock: Add Bouffalo Lab BL808 clock
+ controllers
+
+Number the camera reference and clock output IDs after the IR and LZ4
+ones (42..44, on their topic branches).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ include/dt-bindings/clock/bflb,bl808-clk.h | 11 ++++++-----
+ 1 file changed, 6 insertions(+), 5 deletions(-)
+
+diff --git a/include/dt-bindings/clock/bflb,bl808-clk.h b/include/dt-bindings/clock/bflb,bl808-clk.h
+index 75cd95b1181e..85a336d0ec76 100644
+--- a/include/dt-bindings/clock/bflb,bl808-clk.h
++++ b/include/dt-bindings/clock/bflb,bl808-clk.h
+@@ -62,11 +62,12 @@
+ #define BL808_GLB_MCU_UART		39
+ #define BL808_GLB_GPADC			40
+ #define BL808_GLB_GATE_GPIP		41
+-#define BL808_GLB_CAM_REF		42
+-#define BL808_GLB_CLK_OUT0		43
+-#define BL808_GLB_CLK_OUT1		44
+-#define BL808_GLB_CLK_OUT2		45
+-#define BL808_GLB_CLK_OUT3		46
++/* 42..44 are taken by IR and LZ4 */
++#define BL808_GLB_CAM_REF		45
++#define BL808_GLB_CLK_OUT0		46
++#define BL808_GLB_CLK_OUT1		47
++#define BL808_GLB_CLK_OUT2		48
++#define BL808_GLB_CLK_OUT3		49
+ 
+ /* MM_GLB: D0 (multimedia) domain clocks */
+ #define BL808_MM_XCLK			0
+-- 
+2.43.0
+
