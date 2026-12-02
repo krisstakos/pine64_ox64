@@ -32,6 +32,14 @@ for t in /work/scripts/board/*.py /work/scripts/board/*.sh; do
 done
 
 K=/work/out/kernel${KTREE#linux}
+if [ -d "$K/dsi-video" ]; then
+	install -d "$TARGET/root/tests/dsi-video"
+	cp -a "$K/dsi-video/." "$TARGET/root/tests/dsi-video/"
+else
+	rm -f "$TARGET/root/tests/dsi-video/run.sh" \
+		"$TARGET/root/tests/dsi-video/video-overlay.ko" \
+		"$TARGET/root/tests/dsi-video/video-probe.ko"
+fi
 if [ -d "$K/modules/lib/modules" ]; then
 	rm -rf "$TARGET/lib/modules"
 	mkdir -p "$TARGET/lib/modules"

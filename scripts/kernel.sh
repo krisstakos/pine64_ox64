@@ -241,6 +241,10 @@ case "${1:-help}" in
         || echo "!! $DTB not built (no BL808 DT in this tree?)"
     [ "${SPIDEV:-1}" = 0 ] || "$0" spidev
     [ -z "${CONSOLE_BAUD:-}" ] || "$0" console-baud "$CONSOLE_BAUD"
+    if grep -Eq '^CONFIG_DRM_BL808_DSI=[my]$' "$KOUT/.config" &&
+        [ -f "$DEST/bl808-pine64-ox64.dtb" ]; then
+        /work/scripts/board/dsi-video/build.sh "$KSRC" "$KOUT" "$DEST/dsi-video"
+    fi
     echo ">> kernel $(kmake -s kernelrelease) from $KTREE, branch $(g branch --show-current) -> ${DEST#/work/}"
     ls -la "$DEST"
     ;;
