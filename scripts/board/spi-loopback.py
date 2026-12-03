@@ -4,8 +4,8 @@
 #
 # Needs MOSI bridged to MISO (header pin 25 to pin 21) and a spidev on SPI1
 # (see TESTING.md, SPI notes). Does full-duplex transfers through the spidev
-# ioctl and checks that RX equals TX. Short transfers are polled by the
-# driver, long ones use the RX interrupt, so the IRQ delta is printed too.
+# ioctl and checks that RX equals TX. SPI1 and DMA2 interrupt counts show
+# which path handled the transfer.
 #
 # Usage: python3 spi-loopback.py [/dev/spidevB.C]   (exit status 1 on mismatch)
 import ctypes
@@ -34,12 +34,9 @@ def xfer(data, speed):
     return rx.raw[:n]
 
 
-def spi_irqs():
+def irqs(device):
     with open('/proc/interrupts') as f:
-        for line in f:
-            if 'spi' in line:
-                return int(line.split()[1])
-    return 0
+        return sum(int(line.split()[1]) for line in f if device in line)
 
 
 failed = False
@@ -51,10 +48,12 @@ failed |= not ok
 print('SHORT  tx=%r rx=%r %s' % (msg, r, 'MATCH' if ok else 'MISMATCH'))
 
 # 4096 bytes is spidev's default bufsiz
-for n, speed in [(1, 1000000), (64, 1000000), (4096, 1000000),
+for n, speed in [(1, 1000000), (63, 1000000), (64, 1000000),
+                 (65, 1000000), (4065, 1000000), (4096, 1000000),
                  (4096, 4000000), (4096, 10000000), (4096, 20000000)]:
     data = os.urandom(n)
-    i0 = spi_irqs()
+    spi_before = irqs('30008000.spi')
+    dma_before = irqs('30001000.dma-controller')
     t0 = time.time()
     try:
         r = xfer(data, speed)
@@ -65,9 +64,10 @@ for n, speed in [(1, 1000000), (64, 1000000), (4096, 1000000),
     ms = (time.time() - t0) * 1000
     bad = sum(a != b for a, b in zip(data, r))
     failed |= bad != 0
-    print('LEN %5d @ %8d Hz: %s bad=%d irqs=+%d %.1f ms'
+    print('LEN %5d @ %8d Hz: %s bad=%d SPI irqs=+%d DMA2 irqs=+%d %.1f ms'
           % (n, speed, 'MATCH' if bad == 0 else 'MISMATCH', bad,
-             spi_irqs() - i0, ms))
+             irqs('30008000.spi') - spi_before,
+             irqs('30001000.dma-controller') - dma_before, ms))
 
 print('FAIL' if failed else 'PASS')
 sys.exit(1 if failed else 0)
