@@ -77,6 +77,7 @@ messages. The topics own disjoint files, so they merge without conflicts.
 | `ox64/clk-consumers` | **new:** clk-bflb + spi/i2c/pwm/usb merged, then one DT commit: D0 UART/I2C/SPI take MM_GLB clocks (placeholders dropped), uart1 takes the new GLB MCU UART clock, PWM gets its bus gate, GLB clocks get `bflb,pds`. Driver side on clk-bflb (MCU system clock tree, MCU UART clock, as `fixup!` commits) and pwm-bflb (optional `bus` clock). See [Clock consumers](#clock-consumers) | **board-tested 2026-11-28** on integration 9ce62728dded: all tests pass |
 | `ox64/wdt-bflb` | **new:** watchdog driver for the MCU timer block (`bflb_wdt`, 1..511 s, reports a watchdog reset as `WDIOF_CARDRESET`) + binding + DTS (f32k fixed clock, timer gate as bus clock), on top of clk-bflb. Needs the firmware-m0-loader fix below. See [Watchdog](#watchdog) | **board-tested 2026-11-28**: feeds, stops on magic close, resets the chip and comes back |
 | `ox64/adc-bflb` | **new:** IIO driver for the GPADC (12 external channels + battery, 16-bit, efuse gain trim, differential pairs from DT, chip temperature + thermal zone, DMA buffered capture + overrun counter at 2.4-9.8 k words/s) + binding + DTS (enabled on Ox64 pins 29/34), on top of clk-bflb. See [ADC](#adc) | **board-tested 2026-11-29**: both header channels read 0 V / 3.3 V correctly, vbat 3.175 V |
+| `ox64/efuse-bflb` | Read-only NVMEM provider for the factory MAC and GPADC trim, with DT bindings and a GPADC consumer. See [ADC](#adc) | **boot-tested 2026-12-03** on `test/sdimg` at `a6b4984248db` |
 | `ox64/integration` | `origin/master` + merge of all `ox64/*` | builds clean, 0 warnings; **boot-tested 2026-11-28** (d8913c37a9a4): same drivers bind as on the test kernel plus the clock controllers; SD, Wi-Fi (STA), hwrng, I2C bus scan, PWM sysfs and `reboot` work. Only SDH and DMA0 take clocks from the clock driver so far; the other drivers still use fixed DT clocks, and the MCU bus gates report rate 0 (bus clock not modelled) |
 | `ox64-ref/openbouffalo-v6.5` | the untouched stack on v6.5 | known-good reference |
 
@@ -352,6 +353,15 @@ for the BL808 GPADC, based on the bl_mcu_sdk `bflb_adc.c` sequence.
   Near full scale it reads about 1.8 % low (3.12 V for the 3.18 V rail).
 - Registers: control in AON at 0x2000F90C, result FIFO in GPIP at
   0x20002000, gain trim in efuse word 0x200560F0 bits [25:14] (differs per chip).
+- On `test/sdimg`, GPADC reads its gain and temperature calibration from
+  the `adc-trim` NVMEM cell. Older device trees can still supply the
+  `trim` register resource. The eFuse provider also exposes the factory
+  MAC as a separate read-only cell.
+- The Ox64 boot test verified both trim parity bits, gain 1997/2048,
+  temperature offset 2028, and a factory MAC matching `wlan0`. Across 21
+  samples, median VBAT went from 3175.26 to 3175.66 mV and median chip
+  temperature went from 49.79 to 50.17 °C. Both medians fell within their
+  pre-update ranges.
 - Clocks: `clocks = <&glb_clk BL808_GLB_GPADC>, <&glb_clk BL808_GLB_GATE_GPIP>`
   (`adc`, `bus`; both optional in the driver). `glb_gpadc` is GLB_ADC_CFG0
   0x20000110: mux bit 7 (0 audio PLL, 1 XCLK), divider [5:0] (n+1), enable
