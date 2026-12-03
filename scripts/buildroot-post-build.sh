@@ -50,6 +50,11 @@ else
 	echo "!! no $K/modules: the image keeps buildroot's own kernel"
 fi
 
+# Advertise the system hostname in DHCP requests.
+if [ -f "$TARGET/etc/dhcpcd.conf" ]; then
+	sed -i 's/^#hostname$/hostname/' "$TARGET/etc/dhcpcd.conf"
+fi
+
 if [ -d /work/local/rootfs-overlay ]; then
 	# a directory there replaces a symlink in the target (/etc/dropbear
 	# links to /var/run/dropbear: keeping the host key makes it a directory)
