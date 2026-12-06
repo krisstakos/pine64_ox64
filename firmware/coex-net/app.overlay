@@ -1,0 +1,45 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+
+/* Apply after the M0 coprocessor and UART console overlays. */
+&wifi0 {
+	status = "okay";
+};
+
+/* Linux reserves 1 MiB starting at 0x53f00000. Keep the heaps and HCI
+ * buffers in the last 112 KiB and leave the rest for the loadable image.
+ */
+&m0_image_partition {
+	reg = <0x0 0xe4000>;
+};
+
+/ {
+	chosen {
+		zephyr,shell-uart = &uart0;
+		zephyr,entropy = &coex_entropy;
+	};
+
+	coex_entropy: coex-entropy {
+		compatible = "bflb,coex-entropy";
+	};
+
+	soc {
+		coex_heap: memory@53fe4000 {
+			compatible = "zephyr,memory-region", "mmio-sram";
+			reg = <0x53fe4000 0x1c000>;
+			zephyr,memory-region = "COEXHEAP";
+		};
+	};
+};
+
+/* With the Bluetooth ring above it, reserve 0x22037000..0x22039000
+ * for Ethernet frames. The linker sees the corresponding cached alias.
+ */
+&wram {
+	reg = <0x10000 DT_SIZE_K(28)>;
+	ranges = <0x0 0x10000 DT_SIZE_K(28)>;
+};
+
+&all_ram {
+	reg = <0x62020000 DT_SIZE_K(92)>;
+	ranges = <0x0 0x62020000 DT_SIZE_K(92)>;
+};

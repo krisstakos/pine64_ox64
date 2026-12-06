@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: Apache-2.0
+
+mainmenu "Ox64 Wi-Fi and Bluetooth firmware"
+
+config COEX_D0_ENTROPY
+	bool
+	default y
+	select ENTROPY_HAS_DRIVER
+
+source "Kconfig.zephyr"

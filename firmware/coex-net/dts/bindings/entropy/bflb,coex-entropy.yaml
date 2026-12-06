@@ -1,0 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+
+description: Linux D0 random source over BL808 coexistence shared memory
+compatible: "bflb,coex-entropy"
+include: base.yaml

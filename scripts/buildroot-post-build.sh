@@ -22,6 +22,10 @@ if [ -f "$wifi" ]; then install -m 644 "$wifi" "$FW/"; else echo "!! $wifi missi
 # Bluetooth firmware (./ox64 run scripts/bt-fw.sh) and its smoke test
 bt=/work/out/bt-fw/bl808-m0-bt.bin
 if [ -f "$bt" ]; then install -m 644 "$bt" "$FW/"; else echo "!! $bt missing: run scripts/bt-fw.sh for Bluetooth"; fi
+# Shared Wi-Fi and Bluetooth firmware for m0-radio coex.
+coex=/work/out/radio-coex/bl808-m0-coex-net.bin
+if [ -f "$coex" ]; then install -m 644 "$coex" "$FW/"; fi
+
 t=/work/firmware/bt-shm/hci-test.py
 [ -f "$t" ] && install -m 755 "$t" "$TARGET/usr/bin/hci-test" || true
 

@@ -25,8 +25,11 @@
 #include <zephyr/kernel.h>
 #include <zephyr/irq.h>
 #include <zephyr/sys/sys_io.h>
+#include <zephyr/sys/atomic.h>
+#include <zephyr/sys/byteorder.h>
 #include <zephyr/bluetooth/bluetooth.h>
 #include <zephyr/bluetooth/buf.h>
+#include <zephyr/bluetooth/hci.h>
 #include <zephyr/bluetooth/hci_raw.h>
 
 #define SHM_BASE	0x22039000UL
@@ -180,6 +183,78 @@ wait:
 }
 
 /* D0 -> M0: drain records into the controller */
+#ifdef OX64_BREDR_PTYPE
+/*
+ * In the coexistence image, while Wi-Fi is associated, the controller's
+ * 3 Mbps (8DPSK) EDR transmissions stop reaching the peer: it retries them
+ * for seconds while reception keeps working. Basic rate and 2 Mbps are not
+ * affected, so every BR/EDR ACL link is limited to the packet types in
+ * OX64_BREDR_PTYPE as soon as it comes up. Linux sees the Packet Type
+ * Changed event; the Command Status for our command is not passed on, as
+ * Linux never sent it.
+ */
+#define OP_CHANGE_CONN_PTYPE 0x040f
+#define PTYPE_QUEUE 4
+
+static uint16_t ptype_queue[PTYPE_QUEUE];
+static atomic_t ptype_head, ptype_tail;	/* producer: main, consumer: d2m */
+static atomic_t ptype_inflight;
+
+static void ptype_note_event(const uint8_t *pkt, uint32_t len)
+{
+	atomic_val_t head = atomic_get(&ptype_head);
+
+	/* H4 event: 04 03 0b status handle(2) bdaddr(6) link_type encr */
+	if (len < 14 || pkt[0] != BT_HCI_H4_EVT || pkt[1] != BT_HCI_EVT_CONN_COMPLETE ||
+	    pkt[3] != 0 || pkt[12] != 0x01 || head - atomic_get(&ptype_tail) >= PTYPE_QUEUE) {
+		return;
+	}
+	ptype_queue[head % PTYPE_QUEUE] = sys_get_le16(pkt + 4) & 0x0fff;
+	atomic_set(&ptype_head, head + 1);
+	k_sem_give(&d2m_sem);
+}
+
+static bool ptype_swallow(const uint8_t *pkt, uint32_t len)
+{
+	/* H4 event: 04 0f 04 status ncmd opcode(2) */
+	if (len >= 7 && pkt[0] == BT_HCI_H4_EVT && pkt[1] == BT_HCI_EVT_CMD_STATUS &&
+	    sys_get_le16(pkt + 5) == OP_CHANGE_CONN_PTYPE && atomic_get(&ptype_inflight) > 0) {
+		atomic_dec(&ptype_inflight);
+		return true;
+	}
+	return false;
+}
+
+/* Runs on the D0 -> M0 thread, so it never races Linux's commands */
+static void ptype_send_pending(void)
+{
+	while (atomic_get(&ptype_tail) != atomic_get(&ptype_head)) {
+		atomic_val_t tail = atomic_get(&ptype_tail);
+		uint8_t cmd[7];
+		struct net_buf *buf;
+
+		sys_put_le16(OP_CHANGE_CONN_PTYPE, cmd);
+		cmd[2] = 4;
+		sys_put_le16(ptype_queue[tail % PTYPE_QUEUE], cmd + 3);
+		sys_put_le16(OX64_BREDR_PTYPE, cmd + 5);
+		atomic_set(&ptype_tail, tail + 1);
+
+		buf = bt_buf_get_tx(BT_BUF_CMD, K_FOREVER, cmd, sizeof(cmd));
+		atomic_inc(&ptype_inflight);
+		if (!buf || bt_send(buf)) {
+			atomic_dec(&ptype_inflight);
+			if (buf) {
+				net_buf_unref(buf);
+			}
+		}
+	}
+}
+#else
+static inline void ptype_note_event(const uint8_t *pkt, uint32_t len) { }
+static inline bool ptype_swallow(const uint8_t *pkt, uint32_t len) { return false; }
+static inline void ptype_send_pending(void) { }
+#endif
+
 static void d2m_entry(void *p1, void *p2, void *p3)
 {
 	static uint8_t pkt[REC_MAX];
@@ -225,6 +300,7 @@ static void d2m_entry(void *p1, void *p2, void *p3)
 		if (consumed) {
 			ring_d0(EV_READ);
 		}
+		ptype_send_pending();
 		k_sem_take(&d2m_sem, K_MSEC(50));
 	}
 }
@@ -256,7 +332,10 @@ int main(void)
 	for (;;) {
 		struct net_buf *buf = k_fifo_get(&rx_queue, K_FOREVER);
 
-		m2d_put(buf->data, buf->len);
+		if (!ptype_swallow(buf->data, buf->len)) {
+			ptype_note_event(buf->data, buf->len);
+			m2d_put(buf->data, buf->len);
+		}
 		net_buf_unref(buf);
 	}
 	return 0;

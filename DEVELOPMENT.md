@@ -288,6 +288,29 @@ Open question for the board: the firmware also runs its own DHCP client.
 Its lease shows up in debugfs. Check whether `udhcpc` on Linux gets the same
 address, and whether the firmware's IP stack takes any frames meant for Linux.
 
+## Wi-Fi and Bluetooth coexistence
+
+`ox64/radio-coex-bflb` provides the `bflb_coex_net` Wi-Fi driver for
+`coex0`. It loads the shared M0 firmware, which runs Wi-Fi and a
+dual-mode Bluetooth controller and takes entropy from the Linux RNG.
+The `btbflb` HCI driver attaches to that firmware for BlueZ. Wi-Fi can
+stay connected while the HCI driver is unloaded.
+
+From the coexistence environment checkout, with the Linux topic at
+`src/linux-radio-coex` and the Zephyr workspace initialized, build the
+firmware, kernel, and SD card image.
+
+```sh
+./ox64 run scripts/radio-coex-fw.sh net
+KTREE=linux-radio-coex ./ox64 kernel build
+KTREE=linux-radio-coex ./ox64 buildroot
+```
+
+The Buildroot hook installs `bl808-m0-coex-net.bin` from `out/radio-coex/`.
+On the board, `radio coex` starts the shared image. See the [board
+README](scripts/rootfs-overlay/root/README.md#wi-fi-and-bluetooth) for the
+station and open AP configuration and runtime commands.
+
 ## Reboot
 
 `reboot` used to hang at "reboot: Restarting system": nothing registered a
