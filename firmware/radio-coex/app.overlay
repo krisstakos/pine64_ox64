@@ -1,0 +1,27 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+
+/* Apply after the M0 coprocessor and UART console overlays. */
+&wifi0 {
+	status = "okay";
+};
+
+/* Linux reserves 1 MiB starting at 0x53f00000. Keep the system heap in
+ * the last 48 KiB and leave the rest for the loadable image.
+ */
+&m0_image_partition {
+	reg = <0x0 0xf4000>;
+};
+
+/ {
+	chosen {
+		zephyr,shell-uart = &uart0;
+	};
+
+	soc {
+		coex_heap: memory@53ff4000 {
+			compatible = "zephyr,memory-region", "mmio-sram";
+			reg = <0x53ff4000 0xc000>;
+			zephyr,memory-region = "COEXHEAP";
+		};
+	};
+};

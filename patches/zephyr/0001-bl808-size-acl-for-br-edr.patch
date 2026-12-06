@@ -1,0 +1,31 @@
+diff --git a/drivers/bluetooth/hci/hci_bflb.c b/drivers/bluetooth/hci/hci_bflb.c
+index fd86f667b..2ca56d67d 100644
+--- a/drivers/bluetooth/hci/hci_bflb.c
++++ b/drivers/bluetooth/hci/hci_bflb.c
+@@ -112,18 +112,17 @@ static struct net_buf *bflb_evt_alloc(uint8_t evt, size_t payload_len)
+ 	return buf;
+ }
+ 
+-/* The longest ACL data packet, with its header, that the controller hands
+- * over: an LE data PDU carries up to 251 bytes, and a BR/EDR packet (3-DH5),
+- * which only the BR/EDR variant of the BL61x controller delivers, up to 1021.
++/*
++ * The vendor copy function has no capacity argument. Allow a full 3-DH5
++ * packet from BL808 and dual-mode BL61x even with smaller host pools.
+  */
+-#define BFLB_ACL_RX_MAX                                                                            \
+-	(BT_HCI_ACL_HDR_SIZE + (IS_ENABLED(CONFIG_BFLB_BL61X_BLE_1M2S1BREDR1) ? 1021U : 251U))
++#define BFLB_BREDR_ACL (IS_ENABLED(CONFIG_BT_BFLB_BL808) || \
++			IS_ENABLED(CONFIG_BFLB_BL61X_BLE_1M2S1BREDR1))
++#define BFLB_ACL_RX_MAX (BT_HCI_ACL_HDR_SIZE + (BFLB_BREDR_ACL ? 1021U : 251U))
+ 
+-/* A BR/EDR controller library added for another SoC needs BFLB_ACL_RX_MAX
+- * extended: refuse BR/EDR in the Host with any other variant until it is.
+- */
++/* Zephyr-host BR/EDR support on BL808 is separate from the raw HCI transport. */
+ BUILD_ASSERT(!IS_ENABLED(CONFIG_BT_CLASSIC) || IS_ENABLED(CONFIG_BFLB_BL61X_BLE_1M2S1BREDR1),
+-	     "BFLB_ACL_RX_MAX holds BR/EDR data only for the BR/EDR variant of BL61x");
++	     "Zephyr Host BR/EDR is supported only on the dual-mode BL61x variant");
+ 
+ /*
+  * Controller RX callback — called from controller context (possibly ISR).
