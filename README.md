@@ -192,3 +192,20 @@ This work stands on the shoulders of these projects and their authors:
   **[OpenSBI](https://github.com/riscv-software-src/opensbi)**,
   **[U-Boot](https://docs.u-boot.org/)**, and the BlueZ, wpa_supplicant and
   hostapd projects.
+
+## License
+
+The code in this repository is licensed under the
+[Apache License 2.0](LICENSE), except:
+
+- Files with their own `SPDX-License-Identifier` keep that license, for
+  example the GPL-2.0 board test programs under `scripts/board/` and
+  `scripts/npu/`.
+- `patches/` holds changes to other projects. Each patch is under its
+  project's license: GPL-2.0 for the Linux kernel patches, Apache-2.0
+  for Zephyr, and BSD for hostap.
+- The kernel drivers themselves live in the kernel topic branches and
+  are GPL-2.0, like the rest of the kernel.
+- The vendor Wi-Fi firmware and radio libraries are Bouffalo Lab binaries
+  under their own terms. The build downloads them; this repository
+  doesn't include them.
