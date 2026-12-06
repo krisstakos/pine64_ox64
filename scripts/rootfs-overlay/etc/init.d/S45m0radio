@@ -1,6 +1,6 @@
 #!/bin/sh
 # Start the M0 radio firmware chosen in /etc/default/m0-radio
-# (M0_RADIO=wifi|bt|off, default wifi). Switch at runtime with m0-radio.
+# (M0_RADIO=wifi|bt|coex|off, default wifi). Switch at runtime with m0-radio.
 
 M0_RADIO=wifi
 [ -r /etc/default/m0-radio ] && . /etc/default/m0-radio

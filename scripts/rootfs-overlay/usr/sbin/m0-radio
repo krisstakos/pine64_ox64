@@ -1,22 +1,15 @@
 #!/bin/sh
-# Switch the BL808 M0 core between the Wi-Fi and the Bluetooth firmware.
+# Run the BL808 M0 radio firmware chosen by the user.
 #
-#   m0-radio wifi | bt | off     switch now
-#   m0-radio toggle              Wi-Fi <-> Bluetooth
-#   m0-radio status              which one runs
-#   m0-radio default wifi|bt|off what S45m0radio starts at boot
-#   m0-radio bt-for SECONDS [COMMAND...]
-#                                Bluetooth for a while, then back to Wi-Fi.
-#                                Safe over SSH-on-Wi-Fi: it runs detached,
-#                                COMMAND (e.g. a scan) is stopped after
-#                                SECONDS, its output goes to /var/log/m0-radio-bt.log
+#   m0-radio wifi | bt | coex | off    switch now
+#   m0-radio toggle                    Wi-Fi <-> Bluetooth
+#   m0-radio status                    current mode
+#   m0-radio default [MODE]            read or change the boot default
+#   m0-radio bt-for SECONDS [COMMAND...]    temporary Bluetooth mode
 #   (also installed as "radio")
 #
-# Wi-Fi (bflb_wifi, bl808-m0-fh.bin) and Bluetooth (btbflb, bl808-m0-bt.bin)
-# are separate M0 images, so only one runs at a time; loading a driver
-# loads its firmware and restarts M0. Both modules are blacklisted
-# (/etc/modprobe.d/m0-radio.conf) so the boot-time coldplug does not load
-# both: this script is the only thing that picks one.
+# The coexistence Wi-Fi driver starts the shared image. The HCI driver
+# attaches to it and must be removed before the Wi-Fi driver.
 #
 # Switching away from Wi-Fi drops a session that runs over it; the switch
 # still completes (SIGHUP is ignored, output goes to /var/log/m0-radio.log).
@@ -25,6 +18,8 @@ DEFAULTS=/etc/default/m0-radio
 LOG=/var/log/m0-radio.log
 BT_LOG=/var/log/m0-radio-bt.log
 WPA_CONF=/etc/wpa-sae.conf
+COEX_WPA_CONF=/etc/wpa-coex.conf
+COEX_WPA_PID=/run/m0-coex-wpa.pid
 GLB_SWRST_CFG2=0x20000548	# bit 1: M0 CPU reset
 
 log() { echo "m0-radio: $*"; echo "$(date '+%F %T') $*" >> "$LOG" 2>/dev/null; }
@@ -32,7 +27,8 @@ log() { echo "m0-radio: $*"; echo "$(date '+%F %T') $*" >> "$LOG" 2>/dev/null; }
 loaded() { [ -d "/sys/module/$1" ]; }
 
 current() {
-	if loaded bflb_wifi; then echo wifi
+	if loaded bflb_coex_net; then echo coex
+	elif loaded bflb_wifi; then echo wifi
 	elif loaded btbflb; then echo bt
 	else echo off
 	fi
@@ -86,24 +82,51 @@ start_wifi() {
 	log "Wi-Fi started"
 }
 
-start_bt() {
-	m0_reset_low
-	modprobe btbflb || { log "btbflb failed to load"; return 1; }
+power_bt() {
 	i=0
 	while [ ! -e /sys/class/bluetooth/hci0 ] && [ $i -lt 5 ]; do sleep 1; i=$((i + 1)); done
 	[ -e /sys/class/bluetooth/hci0 ] || { log "no hci0"; return 1; }
-	# bluetoothd (BlueZ) owns hci0 from here on
 	pidof bluetoothd >/dev/null || bluetoothd_ctl start
-	# BlueZ leaves the adapter off; power it on once bluetoothd has it
 	if command -v bluetoothctl >/dev/null; then
 		i=0
 		until timeout 5 bluetoothctl power on < /dev/null 2>/dev/null | grep -q succeeded; do
 			i=$((i + 1))
-			[ $i -ge 10 ] && { log "could not power hci0 on"; break; }
+			[ $i -ge 10 ] && { log "could not power hci0 on"; return 1; }
 			sleep 1
 		done
 	fi
+}
+
+start_bt() {
+	m0_reset_low
+	modprobe btbflb || { log "btbflb failed to load"; return 1; }
+	power_bt || return 1
 	log "Bluetooth started"
+}
+
+stop_coex() {
+	loaded bflb_coex_net || return 0
+	if [ -r "$COEX_WPA_PID" ]; then
+		start-stop-daemon -K -q -p "$COEX_WPA_PID" -x /usr/sbin/wpa_supplicant
+		rm -f "$COEX_WPA_PID"
+	fi
+	ip link set coex0 down 2>/dev/null
+	rmmod bflb_coex_net && log "Coexistence Wi-Fi stopped"
+}
+
+start_coex() {
+	modprobe bflb_coex_net || { log "bflb_coex_net failed to load"; return 1; }
+	if modprobe btbflb attach_coex=1 && power_bt && ip link set coex0 up; then
+		if [ ! -r "$COEX_WPA_CONF" ] ||
+		   wpa_supplicant -B -P "$COEX_WPA_PID" -i coex0 -D nl80211 \
+			-c "$COEX_WPA_CONF" -f /tmp/wpa-coex.log; then
+			log "Coexistence Wi-Fi and Bluetooth started"
+			return 0
+		fi
+	fi
+	stop_bt
+	stop_coex
+	return 1
 }
 
 switch() {
@@ -112,15 +135,17 @@ switch() {
 	[ "$want" = "$have" ] && { echo "m0-radio: $want already running"; return 0; }
 	# keep going if the session we run in goes away with Wi-Fi
 	trap '' HUP
-	if [ "$have" = wifi ] && [ -t 1 ]; then
+	if { [ "$have" = wifi ] || [ "$have" = coex ]; } && [ -t 1 ]; then
 		echo "m0-radio: switching Wi-Fi -> $want, log in $LOG"
 		exec >> "$LOG" 2>&1 < /dev/null
 	fi
-	stop_wifi
-	stop_bt
+	stop_wifi || return 1
+	stop_bt || return 1
+	stop_coex || return 1
 	case $want in
 	wifi) start_wifi ;;
 	bt) start_bt ;;
+	coex) start_coex ;;
 	off) log "M0 radio off" ;;
 	esac
 }
@@ -132,6 +157,7 @@ bt_for_detached() {
 	trap '' HUP
 	exec >> "$BT_LOG" 2>&1 < /dev/null
 	echo "=== $(date '+%F %T') Bluetooth for ${secs}s${*:+: $*}"
+	previous=$(current)
 	if switch bt; then
 		if [ $# -gt 0 ]; then
 			timeout "$secs" "$@"
@@ -140,12 +166,12 @@ bt_for_detached() {
 			sleep "$secs"
 		fi
 	fi
-	switch wifi
+	switch "$previous"
 	echo "=== $(date '+%F %T') back on $(current)"
 }
 
 case "$1" in
-wifi|bt|off)
+wifi|bt|coex|off)
 	switch "$1"
 	;;
 toggle)
@@ -172,14 +198,14 @@ status)
 	;;
 default)
 	case "$2" in
-	wifi|bt|off) mkdir -p "$(dirname $DEFAULTS)"; echo "M0_RADIO=$2" > $DEFAULTS
+	wifi|bt|coex|off) mkdir -p "$(dirname $DEFAULTS)"; echo "M0_RADIO=$2" > $DEFAULTS
 		echo "m0-radio: boot default is $2" ;;
 	"") . $DEFAULTS 2>/dev/null; echo "${M0_RADIO:-wifi}" ;;
-	*) echo "usage: $0 default [wifi|bt|off]" >&2; exit 2 ;;
+	*) echo "usage: $0 default [wifi|bt|coex|off]" >&2; exit 2 ;;
 	esac
 	;;
 *)
-	echo "usage: $0 wifi|bt|off|toggle|status|default [wifi|bt|off]|bt-for SECONDS [COMMAND...]" >&2
+	echo "usage: $0 wifi|bt|coex|off|toggle|status|default [wifi|bt|coex|off]|bt-for SECONDS [COMMAND...]" >&2
 	exit 2
 	;;
 esac

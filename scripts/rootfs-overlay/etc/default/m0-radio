@@ -1,2 +1,2 @@
-# M0 firmware started at boot: wifi, bt or off (see m0-radio)
+# M0 firmware started at boot: wifi, bt, coex or off (see m0-radio)
 M0_RADIO=wifi

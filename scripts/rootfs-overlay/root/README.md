@@ -129,30 +129,66 @@ echo 1 > $D/out_voltage0_powerdown     # output off
 
 ## Wi-Fi and Bluetooth
 
-The M0 core runs either the Wi-Fi or the Bluetooth firmware, never both.
-`radio` (same as `m0-radio`) switches between them:
+The M0 core can run standalone Wi-Fi, standalone Bluetooth, or the shared
+coexistence firmware. The `radio` command (also named `m0-radio`) selects
+the firmware.
 
 ```sh
-radio status               # wifi, bt or off
-radio wifi | bt | off      # switch now
-radio toggle               # Wi-Fi <-> Bluetooth
-radio default bt           # what starts at boot (default: wifi)
-radio bt-for 60 COMMAND    # Bluetooth for 60 s, then back to Wi-Fi
+radio status
+radio coex                   # coex0 and hci0
+radio wifi                   # standalone wlan0
+radio bt                     # standalone hci0
+radio off
+radio default coex           # select coexistence at the next boot
+radio bt-for 60 COMMAND      # run standalone Bluetooth, then restore the previous mode
 ```
 
-Switching to Bluetooth ends an SSH session that runs over Wi-Fi. Use
-`bt-for` from SSH: it keeps running when SSH drops and returns to Wi-Fi by
-itself. The command's output goes to `/var/log/m0-radio-bt.log`, which you
-can read after you reconnect. For example:
+Coexistence exposes 2.4 GHz Wi-Fi through cfg80211 and a dual-mode
+Bluetooth controller through BlueZ. With the shared firmware installed,
+`radio coex` boots M0, starts and powers BlueZ, and brings up `coex0`. Place an open,
+WPA2-Personal, or WPA3-Personal network in `/etc/wpa-coex.conf` to start
+`wpa_supplicant` automatically. WPA2 uses `key_mgmt=WPA-PSK`. WPA3 uses
+`key_mgmt=SAE`, `sae_password="…"`, and `ieee80211w=2` to require
+Protected Management Frames. Both use `proto=RSN`, `pairwise=CCMP`, and
+`group=CCMP`. Set `sae_pwe=0` outside the network block to select
+hunting-and-pecking. The WPA3 access point must support that SAE method
+and group 19. Use the usual DHCP client or static IP configuration on
+`coex0`. Use `iw dev coex0 scan`,
+`iw dev coex0 link`, and `bluetoothctl show` to inspect the two radios.
+
+Coexistence scans use the firmware's channel plan. Scan results include
+the SSID and the original security information elements.
+
+With the matching AP-enabled firmware and Linux module, `hostapd` can
+run an open AP on `coex0` using the `nl80211` backend. Start it when
+`wpa_supplicant` is no longer using `coex0`. Use a visible SSID and a
+20 MHz 2.4 GHz channel. The AP supports open authentication.
+
+```ini
+interface=coex0
+driver=nl80211
+ssid=Ox64-AP
+hw_mode=g
+channel=6
+auth_algs=1
+```
+
+Run `hostapd /path/to/hostapd.conf`, assign an IP address to `coex0`,
+and use `iw dev coex0 station dump` to see associated clients.
+
+Bluetooth Classic supports discovery and ACL data on the shared firmware.
+The controller reports no SCO buffer, so SCO voice audio is unavailable.
+
+The default mode is `wifi`. Its Wi-Fi configuration is
+`/etc/wpa-sae.conf`. Switching away from a Wi-Fi mode can drop SSH, so
+use `radio bt-for` for temporary standalone Bluetooth over SSH.
 
 ```sh
 radio bt-for 30 sh -c 'bluetoothctl --timeout 15 scan on; bluetoothctl devices'
 ```
 
-- Wi-Fi network: `/etc/wpa-sae.conf` (wpa_supplicant).
-- Switch log: `/var/log/m0-radio.log`.
-- Raw HCI check without BlueZ: `radio bt`, then `hci-test --scan 10`
-  (from the console).
+The switch log is `/var/log/m0-radio.log`. Output from `bt-for` goes
+to `/var/log/m0-radio-bt.log`.
 
 ## Other
 
