@@ -3,6 +3,8 @@ cmake_minimum_required(VERSION 3.28.0)
 find_package(Zephyr REQUIRED HINTS $ENV{ZEPHYR_BASE})
 project(ox64_coex_net)
 
+# Packet types for BR/EDR links: no 3 Mbps EDR, see ../bt-shm/src/main.c
+zephyr_compile_definitions(OX64_BREDR_PTYPE=0xEE1C)
 
 target_sources(app PRIVATE ../bt-shm/src/main.c src/bridge.c src/entropy.c src/ap.c)
 target_include_directories(app PRIVATE ${ZEPHYR_BASE}/drivers/wifi/bflb/wifi4)
