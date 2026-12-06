@@ -1,0 +1,36 @@
+From: Ox64 radio-coex <noreply@example.invalid>
+Subject: [PATCH] drivers: bluetooth: hci: bflb: release ACL RX when the host pool is empty
+
+bt_onchiphci_handle_rx_acl() copies the packet out of the controller's
+Exchange Memory and gives the buffer back. When no host RX buffer was
+free, controller_rx_cb() returned before calling it, so the packet was
+dropped and the controller buffer was never released. Extract first, then
+drop only the copy.
+
+diff --git a/drivers/bluetooth/hci/hci_bflb.c b/drivers/bluetooth/hci/hci_bflb.c
+--- a/drivers/bluetooth/hci/hci_bflb.c
++++ b/drivers/bluetooth/hci/hci_bflb.c
+@@ -202,15 +202,20 @@
+ 		static uint8_t acl_rx[BFLB_ACL_RX_MAX];
+ 		uint16_t acl_len;
+ 
++		/*
++		 * Extract first: this also hands the Exchange Memory buffer
++		 * back to the controller. Skipping it when the host pool is
++		 * empty would leak a controller RX buffer for good.
++		 */
++		acl_len = bt_onchiphci_handle_rx_acl(param, acl_rx);
++		__ASSERT(acl_len <= sizeof(acl_rx), "ACL data longer than expected: %u", acl_len);
++
+ 		buf = bt_buf_get_rx(BT_BUF_ACL_IN, K_NO_WAIT);
+ 		if (buf == NULL) {
+ 			LOG_WRN("No buf for ACL data");
+ 			return;
+ 		}
+ 
+-		acl_len = bt_onchiphci_handle_rx_acl(param, acl_rx);
+-		__ASSERT(acl_len <= sizeof(acl_rx), "ACL data longer than expected: %u", acl_len);
+-
+ 		if (acl_len > net_buf_tailroom(buf)) {
+ 			LOG_ERR("ACL data too long for buffer: %u > %zu", acl_len,
+ 				net_buf_tailroom(buf));
