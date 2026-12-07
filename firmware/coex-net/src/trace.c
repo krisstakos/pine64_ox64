@@ -153,3 +153,42 @@ void __wrap_wpa_supplicant_set_state(struct wpa_supplicant *wpa_s, int state)
 	ox64_trace(TR_SUPP_STATE, state, 0);
 	__real_wpa_supplicant_set_state(wpa_s, state);
 }
+
+#define TX_DESC_COUNT 4 /* NX_TXDESC_CNT0 */
+#define TX_STATUS_DONE BIT(31)
+#define TX_STATUS_MARK 0x1U /* completed before this frame */
+extern volatile uint32_t bflb_wifi_tx_status[TX_DESC_COUNT];
+
+/* Records each EAPOL frame and the status the MAC reports for it, which
+ * tells whether the AP acknowledged the frame. Completed descriptors are
+ * marked first, so a descriptor that completes during the call stands out.
+ */
+int __real_bflb_wifi_tx_eth(const uint8_t *frame, uint16_t len, uint8_t vif_idx, uint8_t sta_idx);
+int __wrap_bflb_wifi_tx_eth(const uint8_t *frame, uint16_t len, uint8_t vif_idx, uint8_t sta_idx)
+{
+	bool eapol = len >= 21 && frame[12] == 0x88 && frame[13] == 0x8e;
+	uint32_t before[TX_DESC_COUNT];
+	int ret;
+
+	if (!eapol) {
+		return __real_bflb_wifi_tx_eth(frame, len, vif_idx, sta_idx);
+	}
+	for (int i = 0; i < TX_DESC_COUNT; i++) {
+		if (bflb_wifi_tx_status[i] & TX_STATUS_DONE) {
+			bflb_wifi_tx_status[i] = TX_STATUS_MARK;
+		}
+		before[i] = bflb_wifi_tx_status[i];
+	}
+	ret = __real_bflb_wifi_tx_eth(frame, len, vif_idx, sta_idx);
+	/* Ethernet header (14), EAPOL header (4), descriptor type (1), key info. */
+	ox64_trace(TR_EAPOL_TX, frame[19] << 8 | frame[20],
+		   vif_idx | sta_idx << 8 | (uint32_t)(ret & 0xffff) << 16);
+	for (int i = 0; i < TX_DESC_COUNT; i++) {
+		uint32_t now = bflb_wifi_tx_status[i];
+
+		if (now != before[i] || (now & TX_STATUS_DONE && before[i] != TX_STATUS_MARK)) {
+			ox64_trace(TR_TX_STATUS, i, now);
+		}
+	}
+	return ret;
+}
