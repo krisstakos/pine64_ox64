@@ -11,6 +11,7 @@ hostap=$ws/modules/lib/hostap
 sae_patch=$src/patches/hostap/0001-sme-respect-station-sae-offload.patch
 acl_patch=$src/patches/zephyr/0001-bl808-size-acl-for-br-edr.patch
 acl_rx_patch=$src/patches/zephyr/0002-bl808-release-acl-rx-when-host-pool-is-empty.patch
+eapol_patch=$src/patches/zephyr/0003-bl808-resend-unacknowledged-eapol-frames.patch
 
 apply_patch() {
     if ! git -C "$1" apply --reverse --check "$2" 2>/dev/null; then
@@ -39,6 +40,7 @@ build|net)
         apply_patch "$hostap" "$sae_patch"
         apply_patch "$ws/zephyr" "$acl_patch"
         apply_patch "$ws/zephyr" "$acl_rx_patch"
+        apply_patch "$ws/zephyr" "$eapol_patch"
     fi
     modules="$ws/modules/hal/bouffalolab;$ws/modules/crypto/mbedtls"
     modules+=";$ws/modules/crypto/tf-psa-crypto;$ws/modules/crypto/tf-psa-crypto-drivers"
