@@ -15,6 +15,7 @@
 #include "ap.h"
 #include "bflb_wifi_scan.h"
 #include "coex_shm.h"
+#include "trace.h"
 
 #define ETH_HEADER_SIZE	14
 
@@ -156,6 +157,7 @@ static void drain_tx(void)
 static struct k_spinlock control_lock;
 static uint32_t control_seq;
 static uint32_t control_op;
+static int64_t control_deadline;
 static uint8_t scan_entries[BFLB_SCAN_AP_MAX][SCAN_ENTRY_SIZE] __noinit;
 static uint32_t scan_count;
 static uint32_t scan_sent;
@@ -184,6 +186,7 @@ static void shm_copy_from(void *dest, uint32_t offset, size_t length)
 
 static void complete_command(int status)
 {
+	ox64_trace(TR_BRIDGE_DONE, control_op, status);
 	shm_write(DONE_STATUS, status);
 	barrier_dmem_fence_full();
 	shm_write(DONE_SEQ, control_seq);
@@ -267,6 +270,8 @@ static void wifi_event(struct net_mgmt_event_callback *callback, uint64_t event,
 		return;
 	}
 
+	ox64_trace(TR_NET_EVENT, event == NET_EVENT_WIFI_CONNECT_RESULT ? 1 : 2,
+		   status ? status->status : -EIO);
 	key = k_spin_lock(&control_lock);
 	if (event == NET_EVENT_WIFI_CONNECT_RESULT && control_op == COEX_OP_CONNECT) {
 		if (status && !status->status) {
@@ -286,6 +291,42 @@ static void wifi_event(struct net_mgmt_event_callback *callback, uint64_t event,
 	k_spin_unlock(&control_lock, key);
 }
 
+/*
+ * Finish each command shortly before Linux gives up on it (scan 12 s,
+ * connect 23 s, disconnect 4 s in bflb_coex_net), so the mailbox is free
+ * again when Linux sends its next command.
+ */
+static int64_t command_timeout_ms(uint32_t op)
+{
+	switch (op) {
+	case COEX_OP_SCAN:
+		return 11000;
+	case COEX_OP_CONNECT:
+		return 22000;
+	case COEX_OP_DISCONNECT:
+		return 3500;
+	default:
+		return 7500;
+	}
+}
+
+/*
+ * Zephyr does not always report an outcome for a command. Without a
+ * deadline the command stays pending, every later command waits behind it
+ * unacknowledged and Linux reports EBUSY until the radio restarts.
+ */
+static void expire_command(void)
+{
+	k_spinlock_key_t key = k_spin_lock(&control_lock);
+
+	if (control_op && k_uptime_get() >= control_deadline) {
+		connect_status_pending = false;
+		scan_ready = false;
+		complete_command(-ETIMEDOUT);
+	}
+	k_spin_unlock(&control_lock, key);
+}
+
 static void finish_connect(void)
 {
 	struct wifi_iface_status info = {0};
@@ -300,6 +341,7 @@ static void finish_connect(void)
 	k_spin_unlock(&control_lock, key);
 
 	ret = net_mgmt(NET_REQUEST_WIFI_IFACE_STATUS, wifi_iface, &info, sizeof(info));
+	ox64_trace(TR_FINISH_CONNECT, info.state, ret);
 	key = k_spin_lock(&control_lock);
 	if (connect_status_pending) {
 		connect_status_pending = false;
@@ -477,8 +519,10 @@ static void handle_command(void)
 		k_spin_unlock(&control_lock, key);
 		return;
 	}
+	ox64_trace(TR_BRIDGE_CMD, op, seq);
 	control_seq = seq;
 	control_op = op;
+	control_deadline = k_uptime_get() + command_timeout_ms(op);
 	connect_status_pending = false;
 	scan_count = 0;
 	scan_sent = 0;
@@ -570,6 +614,7 @@ static void bridge_run(void *arg1, void *arg2, void *arg3)
 		handle_command();
 		finish_connect();
 		publish_scan();
+		expire_command();
 		drain_tx();
 		k_sleep(K_MSEC(shm_read(HOST_UP) ? 2 : 20));
 	}
