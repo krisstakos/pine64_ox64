@@ -1,0 +1,97 @@
+From: Ox64 radio-coex <noreply@example.invalid>
+Subject: [PATCH] drivers: wifi: bflb: resend EAPOL frames the AP did not acknowledge
+
+bflb_wifi_tx_eth() waits for the TX status of EAPOL frames but reported
+success even when the MAC ran out of retries without an ACK. A lost
+4-way message 4 was then only repeated after the PTK was installed, in
+reply to the AP resending message 3, encrypted with a key the AP did not
+have yet. The handshake never completed and the AP deauthenticated the
+station about 7 s later.
+
+Return -EIO for an unacknowledged EAPOL frame and send it again, up to
+four times, before message 4 is reported done and the PTK installed.
+
+diff --git a/drivers/wifi/bflb/wifi4/bflb_wifi.h b/drivers/wifi/bflb/wifi4/bflb_wifi.h
+index 520c955a5..18b55f884 100644
+--- a/drivers/wifi/bflb/wifi4/bflb_wifi.h
++++ b/drivers/wifi/bflb/wifi4/bflb_wifi.h
+@@ -22,6 +22,8 @@
+ #define BFLB_WIFI_ETH_HDR_LEN    14U
+ #define BFLB_WIFI_ETH_TYPE_OFF   12U
+ #define BFLB_WIFI_ETH_TYPE_EAPOL 0x888EU
++/* Sends of an EAPOL frame the AP does not acknowledge */
++#define BFLB_WIFI_EAPOL_TX_ATTEMPTS 4
+ 
+ /* Firmware internal table strides (blob ABI). */
+ #define BFLB_WIFI_STA_INFO_STRIDE 368U
+diff --git a/drivers/wifi/bflb/wifi4/bflb_wifi_net.c b/drivers/wifi/bflb/wifi4/bflb_wifi_net.c
+index 8dc5db7b6..46bc1d6d1 100644
+--- a/drivers/wifi/bflb/wifi4/bflb_wifi_net.c
++++ b/drivers/wifi/bflb/wifi4/bflb_wifi_net.c
+@@ -207,14 +207,32 @@ static int bflb_wifi_send(const struct device *dev, struct net_pkt *pkt)
+ 	if (is_eapol) {
+ 		LOG_INF("EAPOL TX len=%zu msg=%d", total, bflb_wifi_eapol_msg_num(buf, total));
+ 	}
+-	if (is_eapol && (bflb_wifi_eapol_msg_num(buf, total) == 4)) {
+-		k_sem_reset(&eapol_msg4_sem);
+-		/* bflb_wifi_tx_eth polls the TX-done status before
+-		 * returning, so the sem can be given on success -- set_key
+-		 * waits on it before installing the PTK.
++	if (is_eapol) {
++		bool msg4 = bflb_wifi_eapol_msg_num(buf, total) == 4;
++
++		if (msg4) {
++			k_sem_reset(&eapol_msg4_sem);
++		}
++		/* bflb_wifi_tx_eth waits for the TX status of EAPOL frames and
++		 * fails with -EIO when the AP did not acknowledge the frame.
++		 * Send it again: a lost message 4 is otherwise only repeated
++		 * after the PTK is installed, encrypted with a key the AP does
++		 * not have yet, and the handshake never completes.
+ 		 */
+-		ret = bflb_wifi_tx_eth(buf, (uint16_t)total, d->vif_idx, d->sta_idx);
+-		if (ret == 0) {
++		for (int i = 0; i < BFLB_WIFI_EAPOL_TX_ATTEMPTS; i++) {
++			ret = bflb_wifi_tx_eth(buf, (uint16_t)total, d->vif_idx, d->sta_idx);
++			if (ret != -EIO) {
++				break;
++			}
++			LOG_WRN("EAPOL msg %d not acked, attempt %d",
++				bflb_wifi_eapol_msg_num(buf, total), i + 1);
++		}
++		if (ret == -EIO) {
++			/* The supplicant's own retries take over from here. */
++			ret = 0;
++		}
++		/* set_key waits on this sem before installing the PTK. */
++		if (msg4 && ret == 0) {
+ 			k_sem_give(&eapol_msg4_sem);
+ 		}
+ 		return ret;
+diff --git a/soc/bflb/bl808/wifi/bflb_wifi_ipc.c b/soc/bflb/bl808/wifi/bflb_wifi_ipc.c
+index de59d3015..b37a76936 100644
+--- a/soc/bflb/bl808/wifi/bflb_wifi_ipc.c
++++ b/soc/bflb/bl808/wifi/bflb_wifi_ipc.c
+@@ -189,6 +189,7 @@ int bflb_wifi_tx_eth(const uint8_t *frame, uint16_t len, uint8_t vif_idx, uint8_
+ 	uint8_t *buf;
+ 	uint32_t slot;
+ 	unsigned int key;
++	int ret = 0;
+ 
+ 	if ((frame == NULL) || (len < BFLB_WIFI_ETH_HDR_LEN) ||
+ 	    (((uint32_t)len + BFLB_TX_HEADROOM) > sizeof(ipc_shared_env.txbuf[0].buf))) {
+@@ -251,9 +252,13 @@ int bflb_wifi_tx_eth(const uint8_t *frame, uint16_t len, uint8_t vif_idx, uint8_
+ 		LOG_DBG("tx: no cfm within %ums, status=0x%08x", BFLB_TX_CFM_WAIT_MAX_MS,
+ 			bflb_wifi_tx_status[slot]);
+ 	} else if ((bflb_wifi_tx_status[slot] & BFLB_TX_STATINFO_SUCCESS) == 0U) {
++		/* The MAC ran out of retries without an ACK: the peer did not
++		 * get the frame. Let the caller send it again.
++		 */
+ 		LOG_DBG("tx: no ack, status=0x%08x", bflb_wifi_tx_status[slot]);
++		ret = -EIO;
+ 	}
+ 
+ 	k_mutex_unlock(&bflb_tx_mutex);
+-	return 0;
++	return ret;
+ }

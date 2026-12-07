@@ -19,6 +19,8 @@ enum {
 	TR_BRIDGE_DONE,		/* a = op, b = status */
 	TR_NET_EVENT,		/* a = 1 connect / 2 disconnect, b = status */
 	TR_FINISH_CONNECT,	/* a = iface state, b = ret */
+	TR_EAPOL_TX,		/* a = key info, b = vif | sta << 8 | ret << 16 */
+	TR_TX_STATUS,		/* a = descriptor, b = status word (bit 23: acked) */
 };
 
 #ifdef OX64_TRACE

@@ -27,7 +27,8 @@ if(OX64_TRACE)
   target_sources(app PRIVATE src/trace.c)
   foreach(fn bflb_wifi_post_event bflb_wifi_connect_req bflb_wifi_disconnect_req
           bflb_wifi_ipc_send_cmd bl_wifi_set_sta_key_internal
-          bflb_wifi_wait_eapol_tx_done bflb_wifi_eapol_input wpa_supplicant_set_state)
+          bflb_wifi_wait_eapol_tx_done bflb_wifi_eapol_input wpa_supplicant_set_state
+          bflb_wifi_tx_eth)
     zephyr_ld_options(-Wl,--wrap=${fn})
   endforeach()
 endif()
