@@ -14,6 +14,7 @@
 
 #include "ap.h"
 #include "coex_shm.h"
+#include "trace.h"
 
 #define AP_OPEN_FLAGS BIT(3)
 
@@ -55,6 +56,11 @@ void __real_bflb_wifi_handle_e2a_msg(struct bflb_wifi_dev *d, uint16_t id,
 void __wrap_bflb_wifi_handle_e2a_msg(struct bflb_wifi_dev *d, uint16_t id,
 				    const void *payload, uint32_t len)
 {
+	/* Leave out the periodic MAC indications, they would flush the ring. */
+	if (id != MM_PRIMARY_TBTT_IND && id != MM_SECONDARY_TBTT_IND && id != MM_RSSI_STATUS_IND &&
+	    id != MM_CHANNEL_SWITCH_IND && id != MM_CHANNEL_PRE_SWITCH_IND && id != MM_TRAFFIC_REQ_IND) {
+		ox64_trace(TR_E2A, id, len >= 4 ? sys_get_le32(payload) : 0);
+	}
 	if (id == APM_STA_ADD_IND || id == APM_STA_DEL_IND) {
 		const struct apm_sta_add_ind *add = payload;
 		const struct apm_sta_del_ind *del = payload;

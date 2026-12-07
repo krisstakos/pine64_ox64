@@ -20,3 +20,14 @@ zephyr_code_relocate(FILES
   LOCATION COEXHEAP_NOINIT)
 
 zephyr_ld_options(-Wl,--wrap=bflb_wifi_handle_e2a_msg)
+
+# Diagnostic event ring (cmake -DOX64_TRACE=1), see src/trace.c.
+if(OX64_TRACE)
+  zephyr_compile_definitions(OX64_TRACE)
+  target_sources(app PRIVATE src/trace.c)
+  foreach(fn bflb_wifi_post_event bflb_wifi_connect_req bflb_wifi_disconnect_req
+          bflb_wifi_ipc_send_cmd bl_wifi_set_sta_key_internal
+          bflb_wifi_wait_eapol_tx_done bflb_wifi_eapol_input wpa_supplicant_set_state)
+    zephyr_ld_options(-Wl,--wrap=${fn})
+  endforeach()
+endif()
