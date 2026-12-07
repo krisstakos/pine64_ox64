@@ -157,6 +157,7 @@ static void drain_tx(void)
 static struct k_spinlock control_lock;
 static uint32_t control_seq;
 static uint32_t control_op;
+static int64_t control_deadline;
 static uint8_t scan_entries[BFLB_SCAN_AP_MAX][SCAN_ENTRY_SIZE] __noinit;
 static uint32_t scan_count;
 static uint32_t scan_sent;
@@ -286,6 +287,42 @@ static void wifi_event(struct net_mgmt_event_callback *callback, uint64_t event,
 		} else if (control_op == COEX_OP_CONNECT) {
 			complete_command(-ENOTCONN);
 		}
+	}
+	k_spin_unlock(&control_lock, key);
+}
+
+/*
+ * Finish each command shortly before Linux gives up on it (scan 12 s,
+ * connect 23 s, disconnect 4 s in bflb_coex_net), so the mailbox is free
+ * again when Linux sends its next command.
+ */
+static int64_t command_timeout_ms(uint32_t op)
+{
+	switch (op) {
+	case COEX_OP_SCAN:
+		return 11000;
+	case COEX_OP_CONNECT:
+		return 22000;
+	case COEX_OP_DISCONNECT:
+		return 3500;
+	default:
+		return 7500;
+	}
+}
+
+/*
+ * Zephyr does not always report an outcome for a command. Without a
+ * deadline the command stays pending, every later command waits behind it
+ * unacknowledged and Linux reports EBUSY until the radio restarts.
+ */
+static void expire_command(void)
+{
+	k_spinlock_key_t key = k_spin_lock(&control_lock);
+
+	if (control_op && k_uptime_get() >= control_deadline) {
+		connect_status_pending = false;
+		scan_ready = false;
+		complete_command(-ETIMEDOUT);
 	}
 	k_spin_unlock(&control_lock, key);
 }
@@ -485,6 +522,7 @@ static void handle_command(void)
 	ox64_trace(TR_BRIDGE_CMD, op, seq);
 	control_seq = seq;
 	control_op = op;
+	control_deadline = k_uptime_get() + command_timeout_ms(op);
 	connect_status_pending = false;
 	scan_count = 0;
 	scan_sent = 0;
@@ -576,6 +614,7 @@ static void bridge_run(void *arg1, void *arg2, void *arg3)
 		handle_command();
 		finish_connect();
 		publish_scan();
+		expire_command();
 		drain_tx();
 		k_sleep(K_MSEC(shm_read(HOST_UP) ? 2 : 20));
 	}
