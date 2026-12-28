@@ -21,10 +21,14 @@ setup() {
 	if [ ! -d zephyr/.git ]; then
 		git clone --filter=blob:none https://github.com/zephyrproject-rtos/zephyr.git
 	fi
-	git -C zephyr fetch -q origin "$ZEPHYR_REV" 2>/dev/null || true
-	git -C zephyr checkout -q -B ox64/m0-coproc "$ZEPHYR_REV"
-	git -C zephyr -c user.name=ox64 -c user.email=ox64@localhost \
-		am -q "$SRC"/patches/zephyr/*.patch
+	# Our two base patches, once. radio-coex-fw.sh applies the bl808-*
+	# ones to the working tree; leave those and any other changes alone.
+	if ! git -C zephyr rev-parse -q --verify refs/heads/ox64/m0-coproc >/dev/null; then
+		git -C zephyr fetch -q origin "$ZEPHYR_REV" 2>/dev/null || true
+		git -C zephyr checkout -q -B ox64/m0-coproc "$ZEPHYR_REV"
+		git -C zephyr -c user.name=ox64 -c user.email=ox64@localhost \
+			am -q "$SRC"/patches/zephyr/0001-soc-*.patch "$SRC"/patches/zephyr/0002-drivers-*.patch
+	fi
 
 	if [ ! -x .venv/bin/west ]; then
 		# Zephyr main needs Python >= 3.12 and CMake >= 3.28; the image
@@ -50,6 +54,15 @@ setup() {
 		ln -sfn gnu/riscv64-zephyr-elf zephyr-sdk-$SDK_VER/riscv64-zephyr-elf
 		rm -f "$a" "$t" sdk.sha256
 	fi
+
+	# environment for radio-coex-fw.sh and for work by hand
+	cat > env.sh <<-EOF
+		# source inside the ox64-dev container
+		. $WS/.venv/bin/activate
+		export ZEPHYR_BASE=$WS/zephyr
+		export ZEPHYR_TOOLCHAIN_VARIANT=zephyr
+		export ZEPHYR_SDK_INSTALL_DIR=$WS/zephyr-sdk-$SDK_VER
+	EOF
 }
 
 build() {

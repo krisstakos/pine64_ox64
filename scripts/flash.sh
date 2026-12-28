@@ -12,20 +12,46 @@
 # Flashing UART is GPIO14 (TX, pin 1) / GPIO15 (RX, pin 2).
 #
 # Usage: flash.sh <port> [what]   what = all (default) | lowload | firmware
-# Env:   FLASHER=blflash|blisp  (default blflash = Bouffalo BLFlashCommand from the SDK)
-#        BAUD=2000000
+# Env:   FLASHER=blflash|blisp|iot  (default blflash = Bouffalo BLFlashCommand from the SDK)
+#          iot = Bouffalo's bflb_iot_tool with DTR held high: the one that works
+#          through a Raspberry Pi Pico UART bridge. It writes one file per
+#          bootloader entry and asks before each.
+#        BAUD=2000000 (iot: 460800)
+#        SET=built|prebuilt  which images (default: built if there are any)
 set -euo pipefail
 TOP="$(cd "$(dirname "$0")/.." && pwd)"
 PORT=${1:-/dev/ttyUSB0}
 WHAT=${2:-all}
-BAUD=${BAUD:-2000000}
 FLASHER=${FLASHER:-blflash}
+if [ "$FLASHER" = iot ]; then BAUD=${BAUD:-460800}; else BAUD=${BAUD:-2000000}; fi
 
 pick() { for f in "$@"; do [ -f "$f" ] && { echo "$f"; return 0; }; done; return 1; }
 PRE="$TOP/out/prebuilt"
-M0=$(pick "$TOP/out/firmware/m0_lowload_bl808_m0.bin" "$PRE"/*/m0_lowload_bl808_m0.bin) || M0=
-D0=$(pick "$TOP/out/firmware/d0_lowload_bl808_d0.bin" "$PRE"/*/d0_lowload_bl808_d0.bin) || D0=
-FW=$(pick "$TOP/out/images/bl808-firmware.bin" "$PRE"/*/bl808-firmware.bin) || FW=
+# d0_lowload copies OpenSBI to an address that OpenSBI is linked for. Our
+# build uses another address than the release, so never mix the two sets.
+if [ -z "${SET:-}" ]; then
+    if [ -f "$TOP/out/images/bl808-firmware.bin" ]; then SET=built; else SET=prebuilt; fi
+fi
+case "$SET" in
+  built)
+    M0=$(pick "$TOP/out/firmware/m0_lowload_bl808_m0.bin") || M0=
+    D0=$(pick "$TOP/out/firmware/d0_lowload_bl808_d0.bin") || D0=
+    FW=$(pick "$TOP/out/images/bl808-firmware.bin") || FW=
+    a=$(cat "$TOP/out/firmware/opensbi-addr" 2>/dev/null) || a=unknown
+    b=$(cat "$TOP/out/images/opensbi-addr" 2>/dev/null) || b=unknown
+    if [ "$a" != "$b" ] || [ "$a" = unknown ]; then
+        echo "The boot firmware and OpenSBI don't match, so the board would not boot:"
+        echo "  out/firmware (d0_lowload) loads OpenSBI to:  $a"
+        echo "  out/images (bl808-firmware.bin) expects:     $b"
+        echo "Run ./ox64 lowload and ./ox64 buildroot (or ./ox64 all) first."; exit 1
+    fi ;;
+  prebuilt)
+    M0=$(pick "$PRE"/*/m0_lowload_bl808_m0.bin) || M0=
+    D0=$(pick "$PRE"/*/d0_lowload_bl808_d0.bin) || D0=
+    FW=$(pick "$PRE"/*/bl808-firmware.bin) || FW= ;;
+  *) echo "SET = built | prebuilt"; exit 1 ;;
+esac
+echo "flashing the $SET images:"
 
 files=()
 case "$WHAT" in
@@ -73,6 +99,19 @@ case "$FLASHER" in
         echo "   re-enter bootloader mode (hold BOOT + reset) before the next file if it fails to handshake"
     done
     ;;
-  *) echo "FLASHER must be blflash or blisp"; exit 1 ;;
+  iot)
+    IMAGE="${OX64_IMAGE:-ox64-dev:latest}"
+    log="$TOP/out/flash/iot.log"; mkdir -p "$TOP/out/flash" "$TOP/cache/home"
+    for e in "${files[@]}"; do
+        read -r name addr f <<<"$e"
+        read -r -p ">> $name -> $addr. Unpower the board, hold BOOT, power on, release, then press Enter: "
+        docker run --rm -it --device "$PORT" -v "$TOP:/work" -w /work -e HOME=/work/cache/home "$IMAGE" \
+            python3 /work/scripts/keepdtr-iot-tool.py --chipname=bl808 --interface=uart --port="$PORT" \
+            --baudrate="$BAUD" --single --firmware="/work/${f#"$TOP"/}" --addr="$addr" 2>&1 | tee "$log"
+        grep -q 'All Successful' "$log" || { echo "!! $name did not report success, see out/flash/iot.log"; exit 1; }
+    done
+    ;;
+  *) echo "FLASHER must be blflash, blisp or iot"; exit 1 ;;
 esac
-echo ">> done. Reset the board without BOOT held; Linux console is GPIO16/17 @ 2000000"
+if [ "$SET" = prebuilt ]; then rate=2000000; else rate=115200; fi
+echo ">> done. Reset the board without BOOT held; Linux console is GPIO16/17 @ $rate"

@@ -6,6 +6,9 @@ set -euo pipefail
 TOP="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
 IMAGE="${OX64_IMAGE:-ox64-dev:latest}"
 PORT_DEFAULT="${OX64_PORT:-/dev/ttyUSB0}"
+# kernel tree: src/linux, or a worktree src/linux-<topic>. local/ktree changes
+# the default on this machine.
+export KTREE="${KTREE:-$(cat "$TOP/local/ktree" 2>/dev/null || echo linux)}"
 
 usage() {
 cat <<EOF
@@ -19,6 +22,12 @@ Environment
   tools                 Copy blisp out of the image to tools/bin (for host flashing)
   prebuilt [variant]    Download the OpenBouffalo v1.0.1 release images -> out/prebuilt
 
+Everything
+  all                   Sources, boot firmware, radio firmware, kernel with every
+                        driver, SD card image. The result is ready to flash:
+                        out/images/sdcard.img + out/firmware + bl808-firmware.bin
+                        RADIO=0 skips the Bluetooth and coexistence firmware
+
 Builds (in container)
   buildroot [defconfig] Full OpenBouffalo build -> out/images
                         (default pine64_ox64_defconfig; also pine64_ox64_full_defconfig)
@@ -28,11 +37,14 @@ Builds (in container)
 
 Board (on host)
   flash [port] [what]   Flash M0/D0 lowload + bl808-firmware.bin (what: all|lowload|firmware)
-                        FLASHER=blisp to use blisp instead of Bouffalo's BLFlashCommand
+                        FLASHER=blisp or FLASHER=iot instead of Bouffalo's
+                        BLFlashCommand; iot works through a Pico UART bridge
+                        SET=prebuilt flashes the 2023 release instead of your build
   sdcard <img> <dev>    Write a full SD card image (DESTRUCTIVE, asks first)
   sd-kernel <dev>       Copy out/kernel Image + DTB (+modules) onto an existing SD card
   sd-rootfs <dev>       Replace the SD card's rootfs (p3) with out/images/rootfs.tar, keeping /lib/modules
-  console [port]        Serial console at 2000000 baud (Linux console = GPIO16/17)
+  console [port] [baud] Serial console (Linux console = GPIO16/17). Default 115200,
+                        the speed of our images; the prebuilt release uses 2000000
   pkg search <term>     Find buildroot packages
   pkg install [-n] [--kernel] <package|CONFIG_X=m>...
                         Build packages / kernel modules and install them on the
@@ -68,7 +80,8 @@ docker_run() {
         -e BR2_CCACHE_DIR=/work/cache/br-ccache \
         -e CCACHE_DIR=/work/cache/ccache \
         ${CONSOLE_BAUD:+-e CONSOLE_BAUD="$CONSOLE_BAUD"} \
-        -e KTREE="${KTREE:-linux}" \
+        -e KTREE="$KTREE" \
+        ${LINUX_SHALLOW:+-e LINUX_SHALLOW="$LINUX_SHALLOW"} \
         "${OX64_DOCKER_ARGS[@]}" \
         "$IMAGE" "$@"
 }
@@ -87,6 +100,7 @@ case "$cmd" in
     fetch)   need_image; docker_run /work/scripts/fetch.sh "$@" ;;
     buildroot) need_image; docker_run /work/scripts/buildroot.sh build "$@" ;;
     br)      need_image; docker_run /work/scripts/buildroot.sh make "$@" ;;
+    all)     need_image; exec "$TOP/scripts/all.sh" ;;
     lowload) need_image; docker_run /work/scripts/lowload.sh "$@" ;;
     prebuilt) need_image; docker_run /work/scripts/prebuilt.sh "$@" ;;
     kernel)  need_image; docker_run /work/scripts/kernel.sh "$@" ;;
@@ -100,13 +114,13 @@ case "$cmd" in
     sd-rootfs) exec "$TOP/scripts/sdcard.sh" rootfs "$@" ;;
     pkg)     need_image; exec "$TOP/scripts/pkg.sh" "$@" ;;
     console)
-        port="${1:-$PORT_DEFAULT}"
-        if command -v picocom >/dev/null; then exec picocom -b 2000000 "$port"
-        elif command -v tio >/dev/null; then exec tio -b 2000000 "$port"
+        port="${1:-$PORT_DEFAULT}"; baud="${2:-${CONSOLE_BAUD:-115200}}"
+        if command -v picocom >/dev/null; then exec picocom -b "$baud" "$port"
+        elif command -v tio >/dev/null; then exec tio -b "$baud" "$port"
         else
             echo "No picocom/tio on host, using the container (needs access to $port)"
             OX64_DOCKER_ARGS=(--device "$port")
-            docker_run picocom -b 2000000 "$port"
+            docker_run picocom -b "$baud" "$port"
         fi ;;
     help|-h|--help) usage ;;
     *) echo "Unknown command: $cmd"; usage; exit 1 ;;

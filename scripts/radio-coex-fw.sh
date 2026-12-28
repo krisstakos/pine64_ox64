@@ -19,12 +19,18 @@ apply_patch() {
     fi
 }
 
+[ -f "$ws/env.sh" ] || "$src/scripts/bt-fw.sh" setup
 cd "$ws"
 . "$ws/env.sh"
 
+fetch_modules() {
+    west update --narrow -o=--depth=1 mbedtls tf-psa-crypto tf-psa-crypto-drivers hostap
+}
+[ -d modules/lib/hostap ] || [ "${1:-}" = setup ] || fetch_modules
+
 case ${1:-build} in
 setup)
-    west update --narrow -o=--depth=1 mbedtls tf-psa-crypto tf-psa-crypto-drivers hostap
+    fetch_modules
     ;;
 build|net)
     build_dir=$out/build
