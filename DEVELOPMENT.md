@@ -14,10 +14,14 @@ Only serial-port and SD-card access run on the host. Everything goes through `./
 |---|---|
 | `ox64` | wrapper; runs scripts in the container with the repo mounted at `/work` |
 | `docker/Dockerfile` | toolchains: riscv64-linux-gnu (kernel), T-Head riscv64-unknown-elf 10.2 (M0/D0 firmware), blisp, dtschema |
-| `scripts/` | `fetch`, `kernel`, `buildroot`, `lowload`, `flash`, `sdcard`, `prebuilt`, `versions.sh` (pins), `topics.conf`, `board/` (scripts that run on the board) |
-| `src/` | sources (gitignored): `linux` (mainline), `buildroot` 2022.11.1, `buildroot_bouffalo`, `OBLFR`, `bl_mcu_sdk` |
+| `scripts/` | `all`, `fetch`, `kernel`, `buildroot`, `lowload`, `flash`, `sdcard`, `prebuilt`, `versions.sh` (pins), `topics.conf`, `board/` (scripts that run on the board) |
+| `kernel/ox64-kernel.bundle` | every `ox64/*` kernel branch, with full history on top of one mainline commit. `./ox64 fetch` unpacks it into `src/linux` |
+| `firmware/` | sources of our M0 firmware (Bluetooth, Wi-Fi + Bluetooth) |
+| `patches/` | patches for Zephyr and hostap, which the firmware build applies; plus older copies of some kernel topics, for reading only (the bundle has the current ones) |
+| `src/` | sources (gitignored): `linux`, `buildroot` 2022.11.1, `buildroot_bouffalo`, `OBLFR`, `bl_mcu_sdk`, `ext/blwnet_xram` (Wi-Fi firmware) |
 | `out/` | build results: `kernel/`, `firmware/`, `images/`, `prebuilt/` |
-| `cache/` | buildroot downloads and ccache, container `$HOME` |
+| `cache/` | buildroot downloads and ccache, container `$HOME`, Zephyr workspace |
+| `local/` | your own settings and secrets (gitignored), see [AGENTS.md](AGENTS.md) |
 
 ## How the board boots (and what each piece is)
 
@@ -31,22 +35,38 @@ microSD  p1 swap | p2 boot (vfat: Image, *.dtb, extlinux) | p3 rootfs (ext4)    
 ## Quick start
 
 ```bash
-./ox64 image                      # build the Docker image (done once)
-./ox64 fetch                      # clone all sources at pinned versions
-
-# Option A, fast: prebuilt OpenBouffalo v1.0.1 release (March 2023)
-./ox64 prebuilt
-# Option B, full build from source (~45-60 min the first time)
-./ox64 buildroot                  # or: ./ox64 buildroot pine64_ox64_full_defconfig
-./ox64 lowload                    # M0/D0 firmware
-
+./ox64 all                        # sources, firmware, kernel with every driver, SD image
 # Flash the SPI NOR: hold BOOT, plug in / reset, release. UART on GPIO14/15 (pins 1/2)
-./ox64 flash /dev/ttyUSB0         # FLASHER=blisp to use blisp instead of BLFlashCommand
+./ox64 flash /dev/ttyUSB0         # FLASHER=blisp or FLASHER=iot to use another tool
 # SD card (DESTRUCTIVE, asks for confirmation; refuses system / >256 GB disks)
 ./ox64 sdcard out/images/sdcard.img /dev/sdX
-# Linux console: GPIO16/17 (pins 32/31) @ 2000000 baud
+# Linux console: GPIO16/17 (pins 32/31) @ 115200 baud
 ./ox64 console /dev/ttyUSB1
 ```
+
+`./ox64 all` runs these steps, which you can also run one at a time:
+
+```bash
+./ox64 image                      # the Docker image (done once)
+./ox64 fetch                      # sources at pinned versions
+./ox64 lowload                    # M0/D0 boot firmware
+./ox64 run scripts/bt-fw.sh       # Bluetooth firmware (sets up cache/zephyr)
+./ox64 run scripts/radio-coex-fw.sh net      # Wi-Fi + Bluetooth firmware
+./ox64 kernel config && CONSOLE_BAUD=115200 ./ox64 kernel build
+./ox64 buildroot                  # root filesystem, SD image, OpenSBI + U-Boot
+```
+
+- `LINUX_SHALLOW=1 ./ox64 all` downloads only the mainline commit the drivers
+  start from, instead of the whole kernel history.
+- To check the board and wiring first, use the 2023 OpenBouffalo release:
+  `./ox64 prebuilt`, then `SET=prebuilt ./ox64 flash <port>`. Its console runs
+  at 2000000 baud: `./ox64 console <port> 2000000`.
+- **Console speed:** OpenSBI and U-Boot always print at 2000000 baud. Linux uses
+  the speed in `scripts/rootfs-overlay/boot/extlinux/extlinux.conf`, 115200,
+  because a Pico UART bridge drops characters at 2000000.
+- **Boot firmware and OpenSBI go together.** `d0_lowload` copies OpenSBI to the
+  address it was linked for (0x53800000 here, 0x3ef80000 in the 2023 release).
+  `./ox64 flash` refuses a pair that doesn't match.
 
 ## Kernel work: one topic branch per feature
 
@@ -55,42 +75,73 @@ patches on v6.5. Here they are split **by path** into one branch per feature
 (`scripts/topics.conf`). `git am --include` keeps the original authors and
 messages. The topics own disjoint files, so they merge without conflicts.
 
-| Branch | Content | State on mainline |
-|---|---|---|
-| `ox64/soc-bouffalolab` | `ARCH_BOUFFALOLAB` Kconfig, MAINTAINERS | forward-ported (SOC_→ARCH_ rename) |
-| `ox64/serial-bflb` | UART driver + binding | ported: void `remove`, `PORT_GENERIC` |
-| `ox64/mailbox-ipc` | M0↔D0 IPC mailbox / irq domain | ported: `irq_domain_create_tree`, void `remove` |
-| `ox64/irqchip-bflb-mcu` | MCU interrupt controller | ported: `irq_domain_create_linear` |
-| `ox64/mmc-sdhci-bflb` | SD card host | ported: managed sdhci-pltfm, managed clock |
-| `ox64/pinctrl-gpio-bflb` | GPIO / pinctrl | ported: int `.set`, `pinctrl_gpio_request(gc, off)`, `PIN_CONFIG_LEVEL`; fixed: muxing to a peripheral now enables the input buffer |
-| `ox64/crypto-seceng` | HW RNG / crypto engine | ported |
-| `ox64/firmware-m0-loader` | M0 firmware loader | ported; fixed: puts the M0 boot address back on reboot (see [Reboot](#reboot)) |
-| `ox64/dts-bl808` | bl808.dtsi, Ox64 + M1s DTS (on top of mailbox-ipc for its header) | ported |
-| `ox64/dma-bflb` | **new:** dmaengine driver for the PL080-derived MCU DMA0/DMA1 (slave SG + cyclic) + binding + GLB syscon + DTS (DMA0, IRQ via `m0ic` 15), on top of dts-bl808 | written here; builds clean, checkpatch clean; not yet board-tested |
-| `ox64/i2s-bflb` | **new:** ASoC DAI driver for the MCU I2S controller + binding + DTS (I2S node, disabled; audio PLL placeholder clock), on top of dma-bflb | written here; builds clean, checkpatch clean; not yet board-tested |
-| `ox64/usb-bflb` | **new:** BL808 support for the mainline FOTG210 dual-role driver (PHY power-up + role from `dr_mode` via a PDS syscon) + bindings + DTS (USB-C port, host mode on Ox64), on top of dts-bl808 | written here; builds clean, checkpatch clean; not yet board-tested |
-| `ox64/spi-bflb` | **new:** SPI host driver for the D0 SPI1 + binding + GLB syscon + DTS (SPI1 on Ox64 pins 21/25/24, CS pin 22), on top of dts-bl808 | written here; builds clean, checkpatch clean; not yet board-tested |
-| `ox64/i2c-bflb` | **new:** I2C driver for the D0 I2C2/I2C3 + binding + DTS (I2C2 on Ox64 pins 27/26), on top of dts-bl808 | written here; builds clean, checkpatch clean; not yet board-tested |
-| `ox64/pwm-bflb` | **new:** PWM driver (4 channels, shared period, waveform API with duty offset) + binding + DTS (channel 1 on GPIO26 on Ox64), on top of dts-bl808 | written here; builds clean, 0 warnings in integration, checkpatch clean, dt_binding_check clean; not yet board-tested |
-| `ox64/wifi-bflb` | **new:** cfg80211 fullmac Wi-Fi driver (`bflb_wifi`) for the M0 Wi-Fi firmware + binding + DTS, on top of dts-bl808 + firmware-m0-loader. See [Wi-Fi](#wi-fi) | written here; builds clean (W=1); not yet board-tested |
-| `ox64/reboot-bflb` | **new:** `syscon-reboot` node (GLB_SWRST_CFG2 power-on reset), on top of dma-bflb for the GLB syscon node. Needs the firmware-m0-loader fix. See [Reboot](#reboot) | written here; board-tested 2026-11-28 (`reboot` comes back, 4/4) |
-| `ox64/clk-consumers` | **new:** clk-bflb + spi/i2c/pwm/usb merged, then one DT commit: D0 UART/I2C/SPI take MM_GLB clocks (placeholders dropped), uart1 takes the new GLB MCU UART clock, PWM gets its bus gate, GLB clocks get `bflb,pds`. Driver side on clk-bflb (MCU system clock tree, MCU UART clock, as `fixup!` commits) and pwm-bflb (optional `bus` clock). See [Clock consumers](#clock-consumers) | **board-tested 2026-11-28** on integration 9ce62728dded: all tests pass |
-| `ox64/wdt-bflb` | **new:** watchdog driver for the MCU timer block (`bflb_wdt`, 1..511 s, reports a watchdog reset as `WDIOF_CARDRESET`) + binding + DTS (f32k fixed clock, timer gate as bus clock), on top of clk-bflb. Needs the firmware-m0-loader fix below. See [Watchdog](#watchdog) | **board-tested 2026-11-28**: feeds, stops on magic close, resets the chip and comes back |
-| `ox64/adc-bflb` | **new:** IIO driver for the GPADC (12 external channels + battery, 16-bit, efuse gain trim, differential pairs from DT, chip temperature + thermal zone, DMA buffered capture + overrun counter at 2.4-9.8 k words/s) + binding + DTS (enabled on Ox64 pins 29/34), on top of clk-bflb. See [ADC](#adc) | **board-tested 2026-11-29**: both header channels read 0 V / 3.3 V correctly, vbat 3.175 V |
-| `ox64/efuse-bflb` | Read-only NVMEM provider for the factory MAC and GPADC trim, with DT bindings and a GPADC consumer. See [ADC](#adc) | **boot-tested 2026-12-03** on `test/sdimg` at `a6b4984248db` |
-| `ox64/integration` | `origin/master` + merge of all `ox64/*` | builds clean, 0 warnings; **boot-tested 2026-11-28** (d8913c37a9a4): same drivers bind as on the test kernel plus the clock controllers; SD, Wi-Fi (STA), hwrng, I2C bus scan, PWM sysfs and `reboot` work. Only SDH and DMA0 take clocks from the clock driver so far; the other drivers still use fixed DT clocks, and the MCU bus gates report rate 0 (bus clock not modelled) |
-| `ox64-ref/openbouffalo-v6.5` | the untouched stack on v6.5 | known-good reference |
+The bundle in `kernel/` carries all of them, so a clone has every branch.
+What has been checked on the board, per driver, is in the
+[README](README.md#what-works-and-how-sure-we-are).
+
+Ported from OpenBouffalo:
+
+| Branch | Content |
+|---|---|
+| `ox64/soc-bouffalolab` | `ARCH_BOUFFALOLAB` Kconfig, MAINTAINERS |
+| `ox64/serial-bflb` | UART driver + binding |
+| `ox64/mailbox-ipc` | M0 to D0 IPC mailbox / irq domain |
+| `ox64/irqchip-bflb-mcu` | MCU interrupt controller; now probes as a platform driver |
+| `ox64/mmc-sdhci-bflb` | SD card host |
+| `ox64/pinctrl-gpio-bflb` | GPIO / pinctrl; fixed: input buffer and function selector for peripherals |
+| `ox64/crypto-seceng` | HW RNG / crypto engine |
+| `ox64/firmware-m0-loader` | M0 firmware loader; fixed: M0 boot address after a [reboot](#reboot), reset pulse |
+| `ox64/dts-bl808` | bl808.dtsi, Ox64 + M1s DTS (on top of mailbox-ipc for its header) |
+
+Written here:
+
+| Branch | Content |
+|---|---|
+| `ox64/clk-bflb`, `ox64/clk-consumers` | Clock controllers (audio, CPU and Wi-Fi PLL, MCU and D0 clocks), and the peripherals that take clocks from them. See [Clock consumers](#clock-consumers) |
+| `ox64/dma-bflb`, `ox64/dma2-bflb` | dmaengine driver for DMA0; then DMA1 and DMA2, DMA for SPI1, I2C2/I2C3 and UART3, 16/32-bit SPI words, MCU I2C0 |
+| `ox64/spi-bflb` | SPI host driver for the D0 SPI1 (pins 21/25/24, chip select pin 22) |
+| `ox64/i2c-bflb` | I2C driver for I2C2/I2C3 (I2C2 on pins 27/26) |
+| `ox64/pwm-bflb` | PWM driver, 4 channels, shared period (channel 1 on GPIO26) |
+| `ox64/usb-bflb` | BL808 support for the mainline FOTG210 dual-role driver |
+| `ox64/emac-bflb` | BL808 Ethernet MAC in the mainline `ethoc` driver |
+| `ox64/i2s-bflb`, `ox64/audio-bflb` | ASoC I2S controller; internal audio codec |
+| `ox64/reboot-bflb` | `syscon-reboot`. See [Reboot](#reboot) |
+| `ox64/wdt-bflb` | Watchdog. See [Watchdog](#watchdog) |
+| `ox64/rtc-bflb`, `ox64/lowpower-bflb` | HBN RTC with alarms; wake from s2idle, power off into hibernate |
+| `ox64/efuse-bflb` | Read-only NVMEM: factory MAC, ADC trim. See [ADC](#adc) |
+| `ox64/adc-bflb` | GPADC (IIO). See [ADC](#adc) |
+| `ox64/dac-bflb` | GPDAC (IIO). See [DAC](#dac) |
+| `ox64/acomp-bflb`, `ox64/pir-bflb` | Analog comparator and PIR detector (IIO events) |
+| `ox64/ir-bflb`, `ox64/touch-bflb` | IR receiver (rc-core); touch keys (input) |
+| `ox64/accel-bflb` (on `ox64/npu-bflb`) | NPU. See [NPU](#npu-accel-driver) |
+| `ox64/lz4d-bflb` | LZ4 decompressor as an acomp driver, used by zswap |
+| `ox64/dma2d-bflb`, `ox64/jpeg-bflb`, `ox64/jpegdec-bflb`, `ox64/h264-bflb` | V4L2 memory-to-memory: 2D DMA, JPEG encoder, JPEG decoder, H.264 encoder |
+| `ox64/osd-bflb`, `ox64/scaler-bflb` | V4L2 memory-to-memory: overlay blending, downscaling |
+| `ox64/csi-bflb` | MIPI CSI-2 camera receiver. See [Camera](#camera-mipi-csi-2) |
+| `ox64/dbi-bflb`, `ox64/dsi-bflb`, `ox64/dsi-video-bflb` | DRM: MIPI DBI, MIPI DSI host, DSI video mode |
+| `ox64/wifi-bflb` | cfg80211 fullmac driver for the stock M0 firmware. See [Wi-Fi](#wi-fi) |
+| `ox64/bt-bflb` | Bluetooth HCI driver for our M0 firmware |
+| `ox64/radio-coex-bflb` | Wi-Fi driver for our combined firmware. See [coexistence](#wi-fi-and-bluetooth-coexistence) |
+| `ox64/vendor-prefix-bflb` | The `bflb` DT vendor prefix |
+
+`ox64/integration` is mainline plus all of the above. This is the branch that
+`./ox64 all` builds. `ox64-ref/openbouffalo-v6.5` is the untouched OpenBouffalo
+stack on v6.5, as a reference; `./ox64 kernel reference` creates it.
 
 Typical loop:
 
 ```bash
 ./ox64 kernel new-topic usb-bflb            # new feature = new branch (from origin/master)
-./ox64 shell                                # edit in src/linux, git commit -s on ox64/usb-bflb
-./ox64 kernel integrate                     # rebuild ox64/integration from all topics
+./ox64 shell                                # edit in src/linux, commit on ox64/usb-bflb
+./ox64 kernel integrate                     # merge new topic commits into ox64/integration
 ./ox64 kernel build                         # -> out/kernel/{Image,bl808-pine64-ox64.dtb,modules}
 ./ox64 sd-kernel /dev/sdX                   # copy Image/DTB/modules onto the SD card (host, sudo)
 ./ox64 console                              # boot and watch
+./ox64 kernel bundle                        # update kernel/ox64-kernel.bundle, then commit it here
 ```
+
+Only people add `Signed-off-by` (`git commit -s`), after review. AI agents
+must not; see [AGENTS.md](AGENTS.md#rules).
 
 Parallel work (several people or agents at once): give each topic its own
 git worktree and build directory, and never switch branches in someone else's
@@ -110,7 +161,8 @@ Upstream-readiness checks:
 ```
 
 `./ox64 kernel config` appends `scripts/kernel-ox64.config` to the OpenBouffalo
-defconfig. Add the options for each new driver there.
+defconfig. Add the options for each new driver there. The command lists every
+option that Kconfig dropped, so check its last lines.
 
 `./ox64 buildroot` likewise appends `scripts/buildroot-ox64.config` (userspace
 for the new drivers, e.g. `iw`, `wpa_supplicant` and `hostapd` for Wi-Fi) to
@@ -120,7 +172,9 @@ then replaces the rootfs on p3 with it (no reformat). It keeps `/lib/modules`
 
 New topics that are not part of the OpenBouffalo patch set (like
 `ox64/i2c-bflb`) are not listed in `topics.conf`. `integrate` merges every
-`ox64/*` branch anyway.
+`ox64/*` branch anyway. It adds to the existing `ox64/integration`; to start
+that branch over, use `integrate --rebuild`, which makes you resolve the
+conflicts between topics again.
 
 Other kernel commands:
 - `./ox64 kernel topics [base]` rebuilds topics from the patches on a new base. Existing branches are kept unless `FORCE=1`.
@@ -128,7 +182,9 @@ Other kernel commands:
 - `./ox64 kernel list` shows each topic branch and how far ahead of the base it is.
 
 When mainline moves: `git -C src/linux fetch`, then rebase each `ox64/<topic>`
-onto `origin/master` (one at a time), then `./ox64 kernel integrate`.
+onto `origin/master` (one at a time), then `./ox64 kernel integrate --rebuild`.
+Set `LINUX_BASE` in `scripts/versions.sh` to the new base before
+`./ox64 kernel bundle`. A shallow clone needs `git -C src/linux fetch --unshallow` first.
 
 ## Known gaps / next steps
 
@@ -139,68 +195,39 @@ Step-by-step board testing guide: [TESTING.md](TESTING.md)
   Open: the M0 Wi-Fi firmware moves the shared MCU UART clock behind Linux's
   back, so ttyS1 runs at twice its baud rate once the firmware is up.
 - Upstreaming to-do from `kernel check`: no binding schemas for `bflb,bl808-sdhci`,
-  `bflb,pinctrl`, `bflb-ipc`, `bflb,bl808-mcu-irq`, `bflb,seceng`; the `bflb`
-  vendor prefix is not registered; unit addresses like `@0x200008C4` are not valid DT style;
+  `bflb,pinctrl`, `bflb-ipc`, `bflb,bl808-mcu-irq`, `bflb,seceng`;
+  unit addresses like `@0x200008C4` are not valid DT style;
   `pine64,ox64` / `bflb,bl808` have no board binding.
-- The commits marked WIP (mailbox) and the ones without Signed-off-by need cleanup before any submission.
-- I2C:
-  - **Clock:** the I2C2/I2C3 input clock (MM peripheral bus, 160 MHz) is a
-    fixed-clock placeholder. Without an MM_GLB clock driver the bus can't go
-    below ~156 kHz, so the Ox64 uses 400 kHz.
-  - **Pull-ups:** the pinctrl driver has no pinconf ops, so internal pull-ups
-    can't be set from DT. Use external pull-ups.
-  - **MCU-side controllers:** I2C0/I2C1 would need the M0 firmware to forward
-    their IRQs.
-  - **MAINTAINERS:** no entry yet. MAINTAINERS belongs to `soc-bouffalolab`,
-    and an entry next to the UART one would conflict when merging.
-- SPI:
-  - **Word size:** only 8-bit words. The hardware also does 16/24/32-bit
-    frames, but their byte order is unverified.
-  - **No DMA.** Transfers are interrupt-driven, and short ones are polled.
-  - **Chip select:** use `cs-gpios`. The native chip select drops whenever the
-    FIFO runs empty.
-  - **Clock:** the 160 MHz input clock is a fixed-clock placeholder.
-  - **Pin roles:** follow GPIO number mod 4 (CS, MISO, MOSI, SCLK). The
-    swapped MOSI/MISO mode isn't exposed.
+- Before any submission: squash the `fixup!` and `amend!` commits, drop the
+  Wi-Fi debug aids, clean up the commits marked WIP (mailbox), review and add
+  Signed-off-by, and replace the `Co-Authored-By:` trailers with the tag the
+  kernel's AI-assistance rules ask for.
+- I2C: the pinctrl driver has no pinconf ops, so internal pull-ups can't be set
+  from DT. Use external ones. No I2C device has been attached yet.
+- SPI: use `cs-gpios`; the native chip select drops whenever the FIFO runs
+  empty. DMA handles 8-bit words only. Pin roles follow GPIO number mod 4 (CS,
+  MISO, MOSI, SCLK), and the swapped MOSI/MISO mode isn't exposed.
 - USB:
+  - **Not working in the last board test** (2026-11-27): a device is detected,
+    but its first control transfer times out.
   - **Role:** one role per boot, chosen by `dr_mode` in the DT (`host` or
-    `peripheral`). No cable-driven role switching.
-  - **Client mode:** the gadget driver handles bulk transfers only. Serial,
-    Ethernet and mass-storage gadgets are fine; audio/video (isochronous)
-    gadgets are not.
+    `peripheral`). No cable-driven role switching. The gadget driver handles
+    bulk transfers only.
   - **VBUS:** unverified whether the Ox64 supplies 5 V to a device on its
-    USB-C port in host mode. Use a powered hub if a device doesn't show up.
-  - **Clock:** the bus clock is the crystal as a placeholder.
+    USB-C port in host mode. Use a powered hub.
 - PWM:
   - **Shared period:** the four channels share one counter. Once a channel
     is enabled, the others can only use the same period (the core rounds
-    to it or fails with `-EBUSY`). Changing the period restarts the counter.
-  - **Clock gate:** the driver relies on the M0 firmware opening the PWM
-    clock gate (GLB_CGEN_CFG1 bit 20, done by OBLFR). There is no GLB clock
-    driver yet.
-  - **Pins:** with function `pwm0`, GPIO n carries channel (n % 8) / 2,
-    positive output on even pins, complementary output on odd pins. This
-    mapping comes from the vendor SDK's board files and is unverified.
+    to it or fails with `-EBUSY`).
   - **Not exposed:** dead time, brake inputs, the period interrupt, and
     the second PWM pin function (`pwm1`).
-- DMA:
-  - **Controllers:** only DMA0 is described. DMA1 (4 channels, 0x20071000)
-    and the D0 DMA2 (for SPI1/I2C2/I2C3/UART3) aren't.
-  - **Assumption:** the M0 firmware doesn't use DMA0 itself.
-- I2S:
-  - **Status:** the node is disabled because the Ox64 has no codec. A
-    board/overlay enables it and muxes the pins (function `i2s`).
-  - **Formats:** S16_LE and S32_LE, 1-2 channels. No S24_LE or TDM yet.
-  - **Clock:** the audio PLL is a 442.368 MHz fixed-clock placeholder,
-    which makes the 8/16/32/48/96 kHz rates exact. The 44.1 kHz family
-    comes out 0.01-0.47% off. Anything more than 0.5% off is refused.
-  - **Unverified details:** the I2S-format framing (LJ + 1-bit offset +
-    inverted FS) and the L/R order in merged 16-bit stereo. See TESTING.md.
-  - **No MCLK output:** the GLB reference clock isn't routed to a pin.
-- Before submitting upstream, replace the `Co-Authored-By:` trailers on the new
-  commits with the tag the kernel's AI-assistance rules ask for
-  (checkpatch flags it as non-standard).
-- Not started anywhere: USB, Ethernet (EMAC), Wi-Fi/BLE in Linux (today via M0 firmware), camera, audio, display.
+- I2S and codec: never run on hardware. The I2S node is disabled, and the image
+  doesn't load the codec driver by itself (`etc/modprobe.d/untested.conf`).
+  S16_LE and S32_LE, 1-2 channels, no MCLK output. The framing and the L/R order
+  are unverified; see TESTING.md.
+- Ethernet: needs a board with an RMII PHY. The node is disabled.
+- Memory: Linux has about 46 MB, 8 MB of it reserved for CMA. 720p H.264 needs
+  about 11 MB of CMA.
 
 ## Notes
 
@@ -224,13 +251,14 @@ cfg80211 **fullmac** driver. It replaces Bouffalo Lab's out-of-tree
                           (XRAM 0x22020000, IPC doorbells, PLIC IRQ 54)
 ```
 
-- The driver loads `/lib/firmware/bl808-m0-fh.bin` (installed by the
-  `blwnet_xram` buildroot package) into the reserved PSRAM at 0x53F00000 and
+- The driver loads `/lib/firmware/bl808-m0-fh.bin` (`./ox64 fetch` gets it,
+  `scripts/buildroot-post-build.sh` installs it) into the reserved PSRAM at 0x53F00000 and
   restarts M0 on it. That firmware also does the IRQ forwarding that
   m0_lowload did, as in the stock OpenBouffalo images.
-- The firmware runs the supplicant. WPA2 needs wpa_supplicant to pass the PMK
-  (4-way handshake offload), and WPA3 needs it to pass the SAE password. Both
-  are advertised. `wpa_supplicant -Dnl80211` uses them automatically.
+- The firmware runs the supplicant and accepts only a passphrase. WPA3 works:
+  wpa_supplicant 2.11 passes the SAE password (SAE offload). **WPA2-only access
+  points don't work:** wpa_supplicant passes a PMK, which the firmware ignores.
+  The combined firmware (below) supports both.
 - Scans: the firmware has no "done" event, so results are read 4 s after the
   start. Its records hold no IEs, so SSID/rates/DS/RSN/WPA IEs are built from
   its auth/cipher summary.
@@ -247,19 +275,18 @@ cfg80211 **fullmac** driver. It replaces Bouffalo Lab's out-of-tree
   mailbox framework (the `ox64/mailbox-ipc` driver is only an irq domain
   today).
 
-Board test plan (first boot):
+Try it on the board. The image starts Wi-Fi at boot with `/etc/wpa-sae.conf`
+([AGENTS.md](AGENTS.md#files-in-local) shows the file):
 
 ```bash
-modprobe bflb_wifi; dmesg | grep bflb       # "BL808 Wi-Fi, firmware ... MAC ..."
-cat /sys/kernel/debug/*.wifi/status         # rings, firmware version, firmware DHCP lease
+radio status                                # wifi
+dmesg | grep bflb                           # "BL808 Wi-Fi, firmware ... MAC ..."
+cat /sys/kernel/debug/*.wifi/status         # rings, firmware version (needs debugfs mounted)
 iw dev wlan0 scan | grep -E 'BSS|SSID|signal'
-iw dev wlan0 connect <open-ssid>            # open network
-wpa_passphrase <ssid> <pass> > /etc/wpa.conf; wpa_supplicant -B -i wlan0 -c /etc/wpa.conf
-udhcpc -i wlan0; ping -c3 1.1.1.1
 iw dev wlan0 link                           # signal from the firmware link status
 ```
 
-AP test (needs hostapd in the rootfs: `BR2_PACKAGE_HOSTAPD=y`; udhcpd is in busybox):
+AP test, not yet run on the board (hostapd is on the image; udhcpd is in busybox):
 
 ```bash
 iw dev wlan0 interface add ap0 type __ap
@@ -296,14 +323,12 @@ dual-mode Bluetooth controller and takes entropy from the Linux RNG.
 The `btbflb` HCI driver attaches to that firmware for BlueZ. Wi-Fi can
 stay connected while the HCI driver is unloaded.
 
-From the coexistence environment checkout, with the Linux topic at
-`src/linux-radio-coex` and the Zephyr workspace initialized, build the
-firmware, kernel, and SD card image.
+`./ox64 all` builds the firmware, the driver and the image. To rebuild only the
+firmware and the image:
 
 ```sh
 ./ox64 run scripts/radio-coex-fw.sh net
-KTREE=linux-radio-coex ./ox64 kernel build
-KTREE=linux-radio-coex ./ox64 buildroot
+./ox64 buildroot
 ```
 
 The Buildroot hook installs `bl808-m0-coex-net.bin` from `out/radio-coex/`.
@@ -315,7 +340,7 @@ station and open AP configuration and runtime commands.
 
 `reboot` used to hang at "reboot: Restarting system": nothing registered a
 restart handler. Two changes fix it; copies of both are in
-[patches/reboot/](patches/reboot/), in case the kernel branches get lost:
+[patches/reboot/](patches/reboot/), for reading:
 
 - `ox64/firmware-m0-loader`: `bflb_reset_m0()` points the M0 reset address
   (PDS_CPU_CORE_CFG14, 0x2000E148) at the Wi-Fi firmware in PSRAM. PDS keeps
@@ -376,7 +401,7 @@ for the BL808 GPADC, based on the bl_mcu_sdk `bflb_adc.c` sequence.
   Near full scale it reads about 1.8 % low (3.12 V for the 3.18 V rail).
 - Registers: control in AON at 0x2000F90C, result FIFO in GPIP at
   0x20002000, gain trim in efuse word 0x200560F0 bits [25:14] (differs per chip).
-- On `test/sdimg`, GPADC reads its gain and temperature calibration from
+- With `ox64/efuse-bflb`, GPADC reads its gain and temperature calibration from
   the `adc-trim` NVMEM cell. Older device trees can still supply the
   `trim` register resource. The eFuse provider also exposes the factory
   MAC as a separate read-only cell.
@@ -520,8 +545,8 @@ accel driver for the BLAI-100 NPU, `drivers/accel/blai`, which replaces the
 and 7 of yoloface are bit-exact against the numpy model in
 `scripts/npu/npu-layer-test.py`, 80 jobs in a row, about 1 ms per job.
 
-- Needs OpenSBI out of the D0 RAM window (env/opensbi-move, OpenSBI at
-  PSRAM 0x53800000). At probe the driver takes the NPU SRAM back
+- Needs OpenSBI out of the D0 RAM window: our build runs it from PSRAM
+  0x53800000, so flash the boot firmware from this build. At probe the driver takes the NPU SRAM back
   (MM_MISC VRAM_CTRL blai_rel, 0xD7D6 -> 0x5756) and refuses with -EBUSY
   if any part of 0x3ef80000..0x3effffff is System RAM or reserved memory.
   It gives the SRAM back on remove.
@@ -539,7 +564,7 @@ and 7 of yoloface are bit-exact against the numpy model in
   interrupt) until it is reset, so START jobs reset it first. INT_STS is
   bit 9 of INT_CFG, and INT_CFG also holds RELU_N, so command writes keep
   RELU_N.
-- Board test: `scripts/npu/npu-accel-run.c` (env/npu-tools) runs a job dir
+- Board test: `scripts/npu/npu-accel-run.c` runs a job dir
   made by `npu-layer-test.py prep`; then `npu-layer-test.py check DIR`.
 - Not done: running a whole model (the blai runtime port still uses the
   debugfs driver), activation-table use, instruction-stream validation.
@@ -555,8 +580,7 @@ Board-tested 2026-12-01 with the TSRC test pattern only (no camera).
 - Path: CSI-2 receiver + D-PHY (0x3001A000, IRQ 53) -> TSRC0 (0x30012800)
   -> DSP2 crossbar (DSP2_MISC 0x30010000) -> DVP2AXI writers 2 and 3
   (0x30012200, IRQ 31). TSRC0 and the crossbar are shared with the OSD
-  driver, so the two cannot stream at once; the test kernel leaves the OSD
-  off.
+  driver, so the two cannot stream at once. Both are modules on the image.
 - Nodes: subdev `bl808-csi` (sink pad from the sensor, source pad to the
   capture node), video node `bl808-capture`. Formats YUYV, NV12 (writer 3
   stores the UV plane), SBGGR8, SBGGR10. `V4L2_CID_TEST_PATTERN` on the
@@ -577,9 +601,10 @@ Board-tested 2026-12-01 with the TSRC test pattern only (no camera).
   `glb_cam_ref` 24 MHz (96 MHz / 4), what the vendor uses for sensors. A
   sensor node takes `clocks = <&glb_clk BL808_GLB_CLK_OUTn>`.
 - Test: `scripts/board/csi-test.c` (see TESTING.md).
+- The sensor clock was measured on a pin (GPIO27, 2026-12-01): 10 to 96 MHz,
+  within 0.03 % of the requested rate.
 - Not tested (no camera): the MIPI PLL power-up, D-PHY settle timing, lane
-  configuration and the sensor data path; the MCLK has not been measured on
-  a pin.
+  configuration and the sensor data path.
 
 ## Clock consumers
 
