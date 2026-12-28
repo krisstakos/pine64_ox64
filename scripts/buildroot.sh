@@ -100,8 +100,24 @@ case "${1:-build}" in
         echo "$sum" > "$OUT/.ox64_fragment"
     fi
     override_packages
+    # Buildroot patches a package only when it unpacks it: start a package
+    # over when its patches in scripts/buildroot-patches/global change.
+    for d in /work/scripts/buildroot-patches/global/*/; do
+        pkg=$(basename "$d"); stamp=$OUT/.ox64_patches_$pkg
+        sum=$(cat "$d"*.patch | md5sum | cut -d' ' -f1)
+        if [ "$(cat "$stamp" 2>/dev/null)" != "$sum" ]; then
+            if ls -d "$OUT/build/$pkg-"* >/dev/null 2>&1; then
+                echo ">> patches for $pkg changed: rebuilding it"
+                brmake "$pkg-dirclean"
+            fi
+            echo "$sum" > "$stamp"
+        fi
+    done
     brmake -j"$(nproc)"
     mkdir -p /work/out/images
+    # for flash.sh, see lowload.sh
+    sed -n 's/^FW_TEXT_START=//p' "$OUT"/build/opensbi-*/platform/generic/objects.mk \
+        | tr 'A-F' 'a-f' > /work/out/images/opensbi-addr
     cp -v "$OUT"/images/{Image,*.dtb,fw_jump.bin,u-boot.bin,bl808-firmware.bin,sdcard.img,boot.scr,rootfs.ext4,rootfs.tar} \
         /work/out/images/ 2>/dev/null || true
     echo ">> images in out/images (sdcard.img, bl808-firmware.bin, ...)"

@@ -29,6 +29,7 @@ for repo in OBLFR; do
     done
 done
 
+rm -f /work/out/firmware/opensbi-addr   # written again once both are built
 for core in m0 d0; do
     app=/work/src/OBLFR/apps/${core}_lowload
     echo ">> building ${core}_lowload"
@@ -39,3 +40,7 @@ for core in m0 d0; do
     cp -v "$bin" "/work/out/firmware/${core}_lowload_bl808_${core}.bin"
 done
 echo ">> firmware in out/firmware"
+# Where this d0_lowload puts OpenSBI. buildroot.sh writes the address OpenSBI
+# is linked for next to bl808-firmware.bin, and flash.sh compares the two.
+awk '$2 == "OPENSBI_DST_ADDR" { print tolower($3) }' /work/src/OBLFR/apps/d0_lowload/src/main.c \
+    > /work/out/firmware/opensbi-addr

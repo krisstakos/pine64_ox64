@@ -43,7 +43,12 @@ Branches (in src/linux):
   new-topic <name> [parent]
                        start a new feature branch ox64/<name> from the base (or ox64/<parent>)
   list                 show topic branches and how far ahead of base they are
-  integrate [base]     rebuild ox64/integration = base + merge of every ox64/* topic
+  integrate            merge the ox64/* topics that ox64/integration lacks
+  integrate --rebuild [base]
+                       start ox64/integration over: base + merge of every topic.
+                       You resolve all conflicts between topics again.
+  bundle               write all ox64/* branches to kernel/ox64-kernel.bundle, the
+                       file that carries them in this repository
   verify               build topics on $LINUX_OB_BASE and check they equal the reference
 
   worktree <topic> [parent]
@@ -64,7 +69,7 @@ EOF
 }
 
 ensure_sources() {
-    [ -d "$KSRC/.git" ] || /work/scripts/fetch.sh linux
+    [ -e "$KSRC/.git" ] || /work/scripts/fetch.sh linux
     [ -d "$PATCHES" ] || /work/scripts/fetch.sh buildroot
 }
 
@@ -120,7 +125,7 @@ build_topic() {
 # Topics that touch the same lines (e.g. a new compatible in a shared
 # binding) conflict on every integrate. git rerere records a resolution the
 # first time it is made by hand and replays it on later integrates.
-integrate() {
+rebuild_integration() {
     local base=$1 prefix=$2 b
     g config rerere.enabled true
     g config rerere.autoUpdate true
@@ -134,10 +139,30 @@ integrate() {
         else
             echo "!! conflict merging $b into $prefix/integration. In src/linux:"
             echo "!!   fix the files, git add them, git commit --no-edit"
-            echo "!!   (rerere records the fix), then rerun: ./ox64 kernel integrate"
+            echo "!!   (rerere records the fix), then rerun this command"
             exit 1
         fi
     done
+}
+
+# Merge only what ox64/integration lacks, so earlier conflict resolutions
+# (which are commits there) stay.
+integrate() {
+    local b n=0
+    if ! g rev-parse -q --verify refs/heads/ox64/integration >/dev/null; then
+        rebuild_integration "${BASE:-origin/master}" ox64; return
+    fi
+    g config rerere.enabled true
+    [ "$(g branch --show-current)" = ox64/integration ] || g checkout -q ox64/integration
+    for b in $(g for-each-ref --format='%(refname:short)' refs/heads/ox64/ | grep -v '^ox64/integration$'); do
+        g merge-base --is-ancestor "$b" HEAD && continue
+        echo ">> merging $b"; n=$((n + 1))
+        g merge -q --no-ff --no-edit -m "Merge topic $b" "$b" && continue
+        echo "!! conflict merging $b into ox64/integration. In src/$KTREE:"
+        echo "!!   fix the files, git add them, git commit --no-edit, then rerun: ./ox64 kernel integrate"
+        exit 1
+    done
+    echo ">> $n topics merged"
 }
 
 case "${1:-help}" in
@@ -178,14 +203,29 @@ case "${1:-help}" in
     ;;
   integrate)
     ensure_clean
-    integrate "${2:-origin/master}" ox64
+    if [ "${2:-}" = --rebuild ]; then rebuild_integration "${3:-origin/master}" ox64; else integrate; fi
     echo ">> ox64/integration checked out; now: ./ox64 kernel build"
+    ;;
+  bundle)
+    # Everything under ox64/* that mainline doesn't have, for publishing with
+    # this repository. fetch.sh unpacks it.
+    out=/work/kernel/ox64-kernel.bundle
+    for b in $(g for-each-ref --format='%(refname:short)' refs/heads/ox64/); do
+        g merge-base --is-ancestor "$LINUX_BASE" "$b" \
+            || { echo "!! $b does not start from LINUX_BASE (scripts/versions.sh)"; exit 1; }
+        g merge-base --is-ancestor "$b" ox64/integration \
+            || { echo "!! $b is not in ox64/integration: run ./ox64 kernel integrate"; exit 1; }
+    done
+    mkdir -p "${out%/*}"
+    g bundle create "$out" $(g for-each-ref --format='%(refname)' refs/heads/ox64/) "^$LINUX_BASE"
+    n=$(g rev-list --count ox64/integration "^$LINUX_BASE")
+    echo ">> ${out#/work/}: $(g for-each-ref refs/heads/ox64/ | wc -l) branches, $n commits, $(du -h "$out" | cut -f1)"
     ;;
   verify)
     ensure_sources; ensure_clean
     "$0" reference
     PREFIX=ox64-verify FORCE=1 INTERACTIVE=0 "$0" topics "$LINUX_OB_BASE"
-    integrate "$LINUX_OB_BASE" ox64-verify
+    rebuild_integration "$LINUX_OB_BASE" ox64-verify
     if g diff --quiet "$REF_BRANCH" ox64-verify/integration; then
         echo ">> OK: topic split reproduces the OpenBouffalo tree exactly"
     else
@@ -224,11 +264,18 @@ case "${1:-help}" in
     # options added by `./ox64 pkg install CONFIG_X=m`
     [ ! -f /work/scripts/kernel-pkg.config ] || cat /work/scripts/kernel-pkg.config >> "$KOUT/.config"
     kmake olddefconfig
-    for opt in ARCH_BOUFFALOLAB SOC_BOUFFALOLAB SERIAL_BFLB SERIAL_BFLB_CONSOLE MMC_SDHCI_BFLB \
-               PINCTRL_BFLB_GPIO BFLB_IPC I2C_BFLB I2C_CHARDEV SPI_BFLB SPI_SPIDEV USB_FOTG210_HCD USB_FOTG210_UDC \
-               BFLB_DMA SND_SOC_BL808_I2S CFG80211 BFLB_WIFI BFLB_WATCHDOG BFLB_GPADC BFLB_GPDAC DRM_ACCEL_BFLB_BLAI; do
-        printf '  %-22s %s\n' "$opt" "$(grep -E "^(# )?CONFIG_$opt[= ]" "$KOUT/.config" | head -1)"
+    # Kconfig drops options without a word: a parent menu is off, or this
+    # branch lacks the driver (normal on a single topic).
+    lost=
+    for opt in $(cat /work/scripts/kernel-ox64.config /work/scripts/kernel-pkg.config 2>/dev/null | grep -E '^CONFIG_[A-Z0-9_]+='); do
+        grep -qxF "$opt" "$KOUT/.config" || lost+=" $opt"
     done
+    if [ -n "$lost" ]; then
+        echo "!! not in this kernel ($(g branch --show-current)), check the parent option or the branch:"
+        printf '!!   %s\n' $lost
+    else
+        echo ">> all options from scripts/kernel-*.config are set"
+    fi
     ;;
   menuconfig) kmake menuconfig ;;
   build)
