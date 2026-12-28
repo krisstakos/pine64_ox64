@@ -3,3 +3,14 @@ out/
 cache/
 tools/bin/
 local/
+
+# Private or machine-specific files: serial logs hold Wi-Fi credentials,
+# MAC addresses and nearby network names
+*.log
+/.cline/
+/tmp/
+/additions
+/todo
+/patches/*-wip-*.diff
+__pycache__/
+*.pyc

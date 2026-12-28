@@ -22,13 +22,13 @@
 #     to /boot (takes effect after a reboot).
 #  -n: build and show what would be sent, send nothing.
 #
-# Environment: OX64_HOST (board address, default 192.0.2.1), SSHPASS
+# Environment: OX64_HOST (board address, default: local/board-host), SSHPASS
 # (root password, used through sshpass -e when set; otherwise ssh keys),
-# KTREE (kernel tree, default linux-sdimg), CONSOLE_BAUD (default 115200).
+# KTREE (kernel tree, default: local/ktree or linux), CONSOLE_BAUD (default 115200).
 set -euo pipefail
 TOP="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
-HOST=${OX64_HOST:-192.0.2.1}
-export KTREE=${KTREE:-linux-sdimg}
+HOST=${OX64_HOST:-$(cat "$TOP/local/board-host" 2>/dev/null || true)}
+export KTREE=${KTREE:-$(cat "$TOP/local/ktree" 2>/dev/null || echo linux)}
 export CONSOLE_BAUD=${CONSOLE_BAUD:-115200}
 KOUT=$TOP/out/kernel-build${KTREE#linux}
 KDEST=$TOP/out/kernel${KTREE#linux}
@@ -40,7 +40,7 @@ board() {
 	if [ -n "${SSHPASS:-}" ]; then sshpass -e "${ssh[@]}" "$@"; else "${ssh[@]}" "$@"; fi
 }
 
-usage() { sed -n '2,30p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
+usage() { sed -n '2,27p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
 
 cmd=${1:-help}; shift || true
 case "$cmd" in
@@ -62,6 +62,8 @@ for a in "$@"; do
 done
 [ ${#pkgs[@]} -gt 0 ] || [ ${#kopts[@]} -gt 0 ] || [ $kernel_inst = 1 ] || usage 1
 mkdir -p "$WORK"
+
+[ -n "$HOST" ] || die "set OX64_HOST or put the board address in local/board-host"
 
 # the board must run the kernel release we build modules for
 krel=$(board uname -r) || die "board $HOST not reachable over ssh"
