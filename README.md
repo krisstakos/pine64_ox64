@@ -40,6 +40,7 @@ driver builds. The confidence levels mean:
   without extra hardware (no camera, panel or Ethernet PHY), or the
   check was only a smoke test.
 - **Untested**: builds clean but has never run on hardware.
+- **Not working**: tried on the board and failed.
 - **Dropped**: investigated on the board and deliberately not turned into
   a driver.
 
@@ -67,7 +68,7 @@ Each topic is also built with `W=1` and checked with `checkpatch` and
 | MCU I2C0 | `dma2-bflb` | Partial | Through a temporary overlay: expected NACK and interrupts at 100 kHz |
 | UART3 DMA | `dma2-bflb` | Partial | Both DMA request lines move data; a full TTY DMA test is pending |
 | PWM | `pwm-bflb` | Verified | Period and duty measured with GPIO edge timestamps, up to about 1 kHz |
-| USB (FOTG210, host or gadget) | `usb-bflb` | Untested | No USB device has been tested on the board yet |
+| USB (FOTG210, host or gadget) | `usb-bflb` | Not working | A plugged-in device is detected, but its first control transfer times out. Gadget mode is untested |
 | Ethernet MAC (RMII) | `emac-bflb` | Partial | 770 TX completions without errors. Link and RX need an external PHY, which the Ox64 lacks |
 | I2S | `i2s-bflb` | Untested | No codec on the board |
 | Audio codec | `audio-bflb` | Untested | Its pins only reach the USB-C connector |
@@ -88,7 +89,7 @@ Each topic is also built with `W=1` and checked with `checkpatch` and
 | Block | Kernel topic | Confidence | Evidence |
 |---|---|---|---|
 | NPU (BLAI-100) | `accel-bflb` | Verified | Four layers of a face-detection network match a reference model bit for bit. No model compiler exists, so whole networks can't be compiled yet |
-| LZ4 decompressor | `lz4d-bflb` | Verified | In daily use: it decompresses zswap pages on the board |
+| LZ4 decompressor | `lz4d-bflb` | Verified | Decompresses zswap pages: 60 MB memory test on 46 MB of RAM, no bad pages. Slower than the CPU, but leaves it free |
 | 2D DMA (DMA2D) | `dma2d-bflb` | Verified | 128 of 128 format and rotation cases |
 | JPEG encoder and decoder | `jpeg-bflb`, `jpegdec-bflb` | Verified | Encodes and decodes on the board. The decoder accepts IJG quality 2 to 75; the hardware has no quantisation-table RAM |
 | H.264 encoder | `h264-bflb` | Verified | QCIF and VGA, Main profile, fixed QP and CBR (1.06 Mbit/s for a 1 Mbit/s target), forced IDR |
@@ -122,25 +123,37 @@ limits Classic links to basic rate and 2 Mbps EDR, which fixed the stalls.
 | `docker/` | The build image: kernel toolchain, T-Head toolchain for the firmware, flashing tools, dtschema |
 | `scripts/` | Fetch, kernel topic workflow, Buildroot, flashing, SD card images, package install onto the board |
 | `scripts/rootfs-overlay/` | What the SD card image adds on the board, including the [board README](scripts/rootfs-overlay/root/README.md) and test scripts in `/root/tests` |
-| `firmware/` | M0 firmware sources (Bluetooth HCI bridge and others) |
-| `patches/` | Patches applied to fetched sources |
-| `src/` (not tracked) | Linux, Buildroot, SDKs; each kernel topic in its own git worktree |
+| `kernel/` | All our kernel branches in one git bundle: `ox64/integration` with every driver, and one `ox64/<driver>` branch each |
+| `firmware/` | M0 firmware sources (Bluetooth, Wi-Fi + Bluetooth) |
+| `patches/` | Patches for the firmware's Zephyr and hostap; readable copies of some kernel topics |
+| `src/`, `out/`, `cache/` (not tracked) | Downloaded sources, build results, download caches: all recreated by the build |
+| `local/` (not tracked) | Your Wi-Fi password, board address and other private settings |
 
 ## Quick start
 
 ```bash
-./ox64 image        # build the Docker image, once
-./ox64 fetch        # clone all sources at pinned versions
-./ox64 buildroot    # kernel, root filesystem and SD card image
-./ox64 lowload      # M0/D0 boot firmware
-./ox64 flash /dev/ttyUSB0                       # hold BOOT while powering on
-./ox64 sdcard out/images/sdcard.img /dev/sdX    # asks before writing
-./ox64 console /dev/ttyUSB1                     # Linux console, 2 Mbaud
+./ox64 all                                      # build everything, every driver included
+./ox64 flash /dev/ttyUSB0                       # boot firmware: hold BOOT while powering on
+./ox64 sdcard out/images/sdcard.img /dev/sdX    # erases the card, asks before writing
+./ox64 console /dev/ttyUSB1                     # Linux console, 115200 baud
+```
+
+You need x86-64 Linux with Docker and about 35 GB of free disk space. The
+first build downloads all sources and takes an hour or more, depending on the
+machine. Set up Wi-Fi and the root password first: see
+[AGENTS.md](AGENTS.md#replace-these-for-your-setup).
+
+To work on one driver, check out its branch in `src/linux`:
+
+```bash
+./ox64 kernel list                    # all driver branches
+./ox64 kernel worktree spi-bflb       # ox64/spi-bflb in src/linux-spi-bflb
 ```
 
 - Full build and kernel workflow: [DEVELOPMENT.md](DEVELOPMENT.md)
 - Board bring-up and test steps: [TESTING.md](TESTING.md)
 - Using the interfaces on the board: [board README](scripts/rootfs-overlay/root/README.md)
+- Your own ports, addresses and Wi-Fi, and rules for AI agents: [AGENTS.md](AGENTS.md)
 
 ## About this project
 
@@ -204,8 +217,8 @@ The code in this repository is licensed under the
 - `patches/` holds changes to other projects. Each patch is under its
   project's license: GPL-2.0 for the Linux kernel patches, Apache-2.0
   for Zephyr, and BSD for hostap.
-- The kernel drivers themselves live in the kernel topic branches and
-  are GPL-2.0, like the rest of the kernel.
+- The kernel branches in `kernel/ox64-kernel.bundle` are GPL-2.0, like the
+  rest of the kernel.
 - The vendor Wi-Fi firmware and radio libraries are Bouffalo Lab binaries
   under their own terms. The build downloads them; this repository
   doesn't include them.

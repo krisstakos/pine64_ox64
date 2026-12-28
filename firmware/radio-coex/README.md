@@ -7,13 +7,12 @@ generator.
 
 ## Build
 
-From the primary Ox64 checkout, with the environment topic at
-`src/radio-coex-env`, run the existing Bluetooth firmware setup first if
-the Zephyr workspace is missing. Then build the prototype.
+This is the stand-alone prototype. The firmware that Linux uses is
+`firmware/coex-net` (`radio-coex-fw.sh net`), which `./ox64 all` builds.
+The script sets up the Zephyr workspace if it is missing.
 
 ```sh
-./ox64 run bash /work/src/radio-coex-env/scripts/radio-coex-fw.sh setup
-./ox64 run bash /work/src/radio-coex-env/scripts/radio-coex-fw.sh build
+./ox64 run scripts/radio-coex-fw.sh build
 ```
 
 The build produces `out/radio-coex/bl808-m0-coex.bin` and its ELF. The

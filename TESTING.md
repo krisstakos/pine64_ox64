@@ -6,17 +6,20 @@ Test in three stages, so that if something fails you know which layer caused it:
 2. **Reference kernel (6.5):** proves our build setup and the SD-card update step work.
 3. **Mainline kernel (`ox64/integration`):** the actual new work.
 
-None of the board-side scripts (`flash`, `sdcard`, `sd-kernel`) had run on real
-hardware when this was written, so stage 1 tests them too.
+For normal use you don't need the stages: `./ox64 all` builds an image with
+every driver, see [DEVELOPMENT.md](DEVELOPMENT.md#quick-start).
 
 ## What you need
 
 - **A 3.3 V USB-UART adapter.** Two is easier: flashing and the Linux console use different pins.
   - **Flashing:** GPIO14 = TX (pin 1), GPIO15 = RX (pin 2).
-  - **Linux console:** GPIO16 = TX (pin 32), GPIO17 = RX (pin 31), at 2,000,000 baud.
+  - **Linux console:** GPIO16 = TX (pin 32), GPIO17 = RX (pin 31). 115200 baud on
+    our images, 2,000,000 on the prebuilt release.
   - Cross TX↔RX and connect GND.
   - The Pine64 docs say FT232RL adapters and the Pine64 JTAG adapter don't work
     for flashing. CP2102, FT232H or a Pico running the ox64-uart firmware do.
+    With a Pico, flash with `FLASHER=iot`: the other tools drop the DTR line,
+    and the bridge then stops forwarding.
 - **The 16 MB flash version of the Ox64.** It's the one with the microSD slot.
   The firmware is written at 8 MB, so the 2 MB version can't run Linux.
 - **A microSD card.** Its contents will be erased.
@@ -24,32 +27,33 @@ hardware when this was written, so stage 1 tests them too.
 ## Stage 1: known-good baseline
 
 ```bash
-cd pine64_0x64
+cd pine64_0x64                      # your clone of this repository
 ./ox64 prebuilt                     # downloads to out/prebuilt/ (skip if already there)
 
 # Bootloader mode: hold BOOT, plug in USB power, release BOOT
-./ox64 flash /dev/ttyUSB0           # M0 + D0 lowload + OpenSBI/U-Boot
-#   if it fails to handshake:  FLASHER=blisp ./ox64 flash /dev/ttyUSB0
+SET=prebuilt ./ox64 flash /dev/ttyUSB0    # M0 + D0 lowload + OpenSBI/U-Boot
+#   if it fails to handshake, add FLASHER=blisp, or FLASHER=iot
 
 lsblk                               # find the SD card, e.g. /dev/sdb
 ./ox64 sdcard out/prebuilt/pine64_ox64_full_defconfig/sdcard-pine64_ox64_full_defconfig.img.xz /dev/sdX
 
-./ox64 console /dev/ttyUSB1         # Linux console adapter
+./ox64 console /dev/ttyUSB1 2000000 # Linux console adapter
 ```
 
 Put the card in and power-cycle without BOOT held. You should see OpenSBI, then
 U-Boot, then Linux. Log in as `root`; buildroot sets no password.
 
 Notes:
-- `flash` uses the lowload we built (identical to the release apart from the
-  build date) plus the release's `bl808-firmware.bin`.
+- `SET=prebuilt` flashes all three images from the release. Without it, `flash`
+  takes the ones you built, if there are any. The two sets can't be mixed.
 - `sdcard` asks you to retype the device path and refuses system disks and
   anything over 256 GB.
 
 ## Stage 2: reference kernel 6.5 built by us
 
 ```bash
-git -C src/linux checkout ox64-ref/openbouffalo-v6.5
+./ox64 fetch
+./ox64 kernel reference             # creates and checks out ox64-ref/openbouffalo-v6.5
 ./ox64 kernel config && ./ox64 kernel build
 
 # keep the release kernel so you can go back (the boot partition is p2)
@@ -71,6 +75,10 @@ git -C src/linux checkout ox64/integration
 Boot it; `uname -r` should show `7.4.0-rc4-…` (or newer if you have rebased).
 Run `config` again every time you switch branches, because both kernels share
 one build directory.
+
+This card still has the release's root filesystem and boot firmware. The NPU,
+Wi-Fi and Bluetooth need ours: use the image and boot firmware from
+`./ox64 all` for them.
 
 ## What to check on the board, per topic branch
 
@@ -99,8 +107,10 @@ one build directory.
 
 ## If mainline doesn't boot
 
-- **Save the full log:** `picocom -b 2000000 -g boot.log /dev/ttyUSB1`. Most
-  likely the hang shows which driver caused it.
+- **Save the full log:** `picocom -b 115200 -g boot.log /dev/ttyUSB1` (2000000 on
+  a prebuilt card). Most likely the hang shows which driver caused it. Our image
+  boots with `loglevel=3`; set `loglevel=8` in `extlinux.conf` on the boot
+  partition for the full log.
 - **Get back to a working system:** put the SD card in your PC and run
   `./ox64 sd-kernel` with the reference kernel, or rename `Image.release` back
   to `Image`.
@@ -109,6 +119,9 @@ one build directory.
   `ox64/<topic>` branch, followed by `./ox64 kernel integrate`.
 
 ## USB notes
+
+**Not working yet** (last tested 2026-11-27): the board detects a device, but the
+first control transfer times out and the port keeps resetting.
 
 - **Interrupt:** the controller's interrupt comes through the MCU
   interrupt mirror (`m0ic`, hwirq 21). It shows up in `/proc/interrupts`
