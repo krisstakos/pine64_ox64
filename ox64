@@ -30,7 +30,7 @@ Everything
 
 Builds (in container)
   buildroot [defconfig] Full OpenBouffalo build -> out/images
-                        (default pine64_ox64_defconfig; also pine64_ox64_full_defconfig)
+                        (default pine64_ox64_full_defconfig; pine64_ox64_defconfig is minimal)
   br <make args>        Raw buildroot make, e.g. 'br menuconfig', 'br linux-rebuild'
   lowload               Build M0/D0 lowload firmware (OBLFR) -> out/firmware
   kernel <subcmd>       Kernel workflow, see './ox64 kernel help'
