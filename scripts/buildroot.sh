@@ -44,8 +44,15 @@ override_packages() {
 
 case "${1:-build}" in
   build)
-    defconfig="${2:-pine64_ox64_defconfig}"
+    defconfig="${2:-pine64_ox64_full_defconfig}"
     if [ ! -f "$OUT/.config" ] || [ "$(cat "$OUT/.ox64_defconfig" 2>/dev/null)" != "$defconfig" ]; then
+        # Buildroot neither removes deselected packages nor rebuilds changed
+        # ones, so another package set needs a clean build.
+        if [ -d "$OUT/build" ]; then
+            echo ">> package set changed to $defconfig: starting a clean build"
+            brmake clean
+        fi
+        rm -f "$OUT/.ox64_fragment" "$OUT"/.ox64_patches_*
         # buildroot_bouffalo's defconfigs (since Oct 2023) use the RISC-V ISA option
         # names of buildroot >= 2023.02 (BR2_RISCV_ISA_RVM ...). On the pinned
         # 2022.11.x those are hidden and silently dropped, which yields an lp64
