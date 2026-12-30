@@ -16,6 +16,11 @@ how.
 > the kernel yet, and the kernel commits still need the author's review and
 > Signed-off-by (see [About this project](#about-this-project)).
 
+**Get started:** [download the prebuilt image](../../releases)
+or read the [wiki](../../wiki), which covers
+installing, building, testing and using each block. The v0.1.0 image has not
+been booted on a board yet; the results below come from earlier builds.
+
 ## The chip
 
 | Core | Role here |
