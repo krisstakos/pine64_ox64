@@ -270,7 +270,8 @@ cfg80211 **fullmac** driver. It replaces Bouffalo Lab's out-of-tree
   hidden SSID, only 20 MHz, and channels 1-13. STA + AP run at the same time
   only on the station's channel. The AP has its own firmware MAC. Station
   join/leave is polled every 2 s (`iw dev ap0 station dump`). Single stations
-  cannot be kicked. Run udhcpd on the AP interface.
+  cannot be kicked. The image has no DHCP server for the AP's clients: add one
+  with `./ox64 pkg install dnsmasq`, or give them fixed addresses.
 - Not yet: monitor mode, power save, and moving the doorbells onto the
   mailbox framework (the `ox64/mailbox-ipc` driver is only an irq domain
   today).
@@ -286,7 +287,8 @@ iw dev wlan0 scan | grep -E 'BSS|SSID|signal'
 iw dev wlan0 link                           # signal from the firmware link status
 ```
 
-AP test, not yet run on the board (hostapd is on the image; udhcpd is in busybox):
+AP test, not yet run on the board. hostapd is on the image, a DHCP server is
+not, so give the client a fixed address such as 192.168.4.2:
 
 ```bash
 iw dev wlan0 interface add ap0 type __ap
@@ -302,7 +304,7 @@ rsn_pairwise=CCMP
 wpa_passphrase=ox64ox64ox64
 CONF
 hostapd -B /etc/hostapd-ap0.conf
-ip addr add 192.168.4.1/24 dev ap0; udhcpd /etc/udhcpd-ap0.conf
+ip addr add 192.168.4.1/24 dev ap0
 iw dev ap0 station dump                     # phone shows up within ~2 s
 ```
 
